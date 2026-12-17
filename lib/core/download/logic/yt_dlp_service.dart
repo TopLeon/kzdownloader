@@ -8,8 +8,37 @@ import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
 // Handles yt-dlp operations: metadata retrieval, subtitle extraction, and download management.
 class YtDlpService {
+  // Shared singleton prevents leaking a new YoutubeExplode HTTP client on every call.
+  static final YtDlpService _shared = YtDlpService._internal();
+  factory YtDlpService() => _shared;
+  YtDlpService._internal();
+
   final BinaryManager _binaryManager = BinaryManager();
   final YoutubeExplode _yt = YoutubeExplode();
+
+  // Runs a process with a hard timeout that kills the OS process if exceeded
+  // (unlike Process.run().timeout() which leaves orphaned zombie processes).
+  Future<ProcessResult> _runProcessWithTimeout(
+    String executable,
+    List<String> arguments,
+    Duration timeout,
+  ) async {
+    final process = await Process.start(executable, arguments);
+    final stdoutFuture =
+        process.stdout.transform(const Utf8Decoder(allowMalformed: true)).join();
+    final stderrFuture =
+        process.stderr.transform(const Utf8Decoder(allowMalformed: true)).join();
+
+    try {
+      final exitCode = await process.exitCode.timeout(timeout);
+      final stdout = await stdoutFuture;
+      final stderr = await stderrFuture;
+      return ProcessResult(process.pid, exitCode, stdout, stderr);
+    } on TimeoutException {
+      process.kill(ProcessSignal.sigkill);
+      rethrow;
+    }
+  }
 
   // Retrieves metadata using youtube_explode (fast, YouTube only) with yt-dlp fallback.
   Future<Map<String, dynamic>> getMetadata(String url) async {
@@ -27,9 +56,12 @@ class YtDlpService {
   bool _isYouTubeUrl(String url) {
     try {
       final host = Uri.parse(url).host.toLowerCase();
-      return host.contains('youtube.com') ||
-          host.contains('youtu.be') ||
-          host.contains('youtube-nocookie.com');
+      return host == 'youtube.com' ||
+          host.endsWith('.youtube.com') ||
+          host == 'youtu.be' ||
+          host.endsWith('.youtu.be') ||
+          host == 'youtube-nocookie.com' ||
+          host.endsWith('.youtube-nocookie.com');
     } catch (_) {
       return false;
     }
@@ -44,7 +76,13 @@ class YtDlpService {
               'youtube_explode did not respond within 10 seconds.'),
         );
 
-    final manifest = await _yt.videos.streamsClient.getManifest(video.id.value);
+    final manifest = await _yt.videos.streamsClient
+        .getManifest(video.id.value)
+        .timeout(
+          const Duration(seconds: 12),
+          onTimeout: () => throw TimeoutException(
+              'youtube_explode manifest timed out after 12 seconds.'),
+        );
 
     final formats = <Map<String, dynamic>>[];
 
@@ -142,10 +180,10 @@ class YtDlpService {
     ];
 
     try {
-      final result = await Process.run(execPath, args).timeout(
+      final result = await _runProcessWithTimeout(
+        execPath,
+        args,
         const Duration(seconds: 30),
-        onTimeout: () =>
-            throw TimeoutException('yt-dlp did not respond within 30 seconds.'),
       );
 
       if (result.exitCode != 0) {
@@ -282,49 +320,58 @@ class YtDlpService {
   Future<String?> fetchVideoSubtitles(String url,
       {String langCode = 'en'}) async {
     try {
-      return await _fetchSubtitlesWithYtDlp(url, langCode);
+      final res = await _fetchSubtitlesWithYtDlp(url, langCode);
+      if (res != null && res.isNotEmpty) return res;
     } catch (_) {
-      return await _fetchSubtitlesWithYtDlp(url, 'en');
+      if (langCode == 'en') rethrow;
     }
+    if (langCode == 'en') return null;
+    return await _fetchSubtitlesWithYtDlp(url, 'en');
   }
 
   Future<String?> _fetchSubtitlesWithYtDlp(String url, String langCode) async {
     Directory? tempDir;
     try {
       final ytDlpPath = await _binaryManager.getYtDlpPath();
-      tempDir = Directory.systemTemp.createTempSync('yt_subs_');
+      tempDir = await Directory.systemTemp.createTemp('yt_subs_');
       final filePath =
           '${tempDir.path}/subs_${DateTime.now().millisecondsSinceEpoch}';
 
-      final result = await Process.run(ytDlpPath, [
-        '--skip-download',
-        '--write-sub',
-        '--write-auto-sub',
-        '--sub-lang',
-        '$langCode,$langCode-orig',
-        '--convert-subs',
-        'vtt',
-        '--force-ipv4',
-        '--geo-bypass',
-        '--ignore-config',
-        '--user-agent',
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        '-o',
-        filePath,
-        url,
-      ]);
+      final result = await _runProcessWithTimeout(
+        ytDlpPath,
+        [
+          '--skip-download',
+          '--write-sub',
+          '--write-auto-sub',
+          '--sub-lang',
+          '$langCode,$langCode-orig',
+          '--convert-subs',
+          'vtt',
+          '--force-ipv4',
+          '--geo-bypass',
+          '--ignore-config',
+          '--user-agent',
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          '-o',
+          filePath,
+          url,
+        ],
+        const Duration(seconds: 30),
+      );
 
-      final dirFiles = tempDir.listSync();
+      final dirFiles = await tempDir.list().toList();
       File? subFile;
 
-      try {
-        subFile = dirFiles
-            .map((e) => File(e.path))
-            .firstWhere((f) => f.path.contains('.$langCode.vtt'));
-      } catch (_) {
-        for (var file in dirFiles) {
-          if (file.path.endsWith('.vtt')) {
-            subFile = File(file.path);
+      for (final entity in dirFiles) {
+        if (entity.path.contains('.$langCode.vtt')) {
+          subFile = File(entity.path);
+          break;
+        }
+      }
+      if (subFile == null) {
+        for (final entity in dirFiles) {
+          if (entity.path.endsWith('.vtt')) {
+            subFile = File(entity.path);
             break;
           }
         }
@@ -341,7 +388,9 @@ class YtDlpService {
       throw Exception(e);
     } finally {
       try {
-        tempDir?.deleteSync(recursive: true);
+        if (tempDir != null && await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
       } catch (_) {}
     }
   }
@@ -392,8 +441,11 @@ class YtDlpService {
     ];
 
     try {
-      final result = await Process.run(execPath, args)
-          .timeout(const Duration(seconds: 60));
+      final result = await _runProcessWithTimeout(
+        execPath,
+        args,
+        const Duration(seconds: 60),
+      );
 
       if (result.exitCode != 0) {
         throw Exception('yt-dlp error: ${result.stderr}');

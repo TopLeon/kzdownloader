@@ -73,6 +73,7 @@ class _OllamaModelSelectorState extends ConsumerState<OllamaModelSelector> {
   bool _obscureApiKey = true;
   final SettingsService _settingsService = SettingsService();
   int _maxCharactersForAI = 25000;
+  String? _selectedModelName;
 
   @override
   void initState() {
@@ -80,35 +81,45 @@ class _OllamaModelSelectorState extends ConsumerState<OllamaModelSelector> {
     _initData();
   }
 
+  @override
+  void dispose() {
+    _apiKeyController.dispose();
+    _lmStudioUrlController.dispose();
+    super.dispose();
+  }
+
   Future<void> _initData() async {
     final settings = ref.read(settingsServiceProvider);
     final provider = await settings.getAiProvider();
     final maxChars = await _settingsService.getMaxCharactersForAI();
+    final savedModel = await settings.selectedAiModel;
 
     String? apiKey;
     if (provider == 'openai') {
       apiKey = await ref
           .read(secureStorageServiceProvider)
           .readSecureData(StorageKeys.openAiApiKey);
-      if (apiKey != null) _apiKeyController.text = apiKey;
+      if (apiKey != null && mounted) _apiKeyController.text = apiKey;
     } else if (provider == 'google') {
       apiKey = await ref
           .read(secureStorageServiceProvider)
           .readSecureData(StorageKeys.googleApiKey);
-      if (apiKey != null) _apiKeyController.text = apiKey;
+      if (apiKey != null && mounted) _apiKeyController.text = apiKey;
     } else if (provider == 'lmstudio') {
       final baseUrl = await _settingsService.getLmStudioBaseUrl();
-      _lmStudioUrlController.text = baseUrl;
+      if (mounted) _lmStudioUrlController.text = baseUrl;
       LlmService().setLmStudioBaseUrl(baseUrl);
       apiKey = await ref
           .read(secureStorageServiceProvider)
           .readSecureData(StorageKeys.lmStudioApiKey);
-      if (apiKey != null) _apiKeyController.text = apiKey;
+      if (apiKey != null && mounted) _apiKeyController.text = apiKey;
     }
 
+    if (!mounted) return;
     setState(() {
       _currentProvider = provider;
       _maxCharactersForAI = maxChars;
+      _selectedModelName = savedModel;
     });
 
     _configureLlmService(provider, apiKey);
@@ -137,17 +148,20 @@ class _OllamaModelSelectorState extends ConsumerState<OllamaModelSelector> {
 
   Future<void> _loadModels(String provider) async {
     try {
+      if (!mounted) return;
       setState(() {
         _loading = true;
         _error = null;
       });
 
       final models = await LlmService().fetchAvailableModels();
+      if (!mounted) return;
       setState(() {
         _models = models;
         _loading = false;
       });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _loading = false;
         _error = e.toString();
@@ -174,6 +188,7 @@ class _OllamaModelSelectorState extends ConsumerState<OllamaModelSelector> {
             .writeSecureData(StorageKeys.lmStudioApiKey, key);
         LlmService().setProvider(LlmProvider.lmstudio, apiKey: key);
       }
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text(AppLocalizations.of(context)!.apiKeySaved),
         backgroundColor: Theme.of(context).colorScheme.surface,
@@ -185,16 +200,12 @@ class _OllamaModelSelectorState extends ConsumerState<OllamaModelSelector> {
   @override
   Widget build(BuildContext context) {
     final settingsService = ref.watch(settingsServiceProvider);
-    final currentModelFetch = settingsService.selectedAiModel;
     final l10n = AppLocalizations.of(context)!;
     final colorScheme = Theme.of(context).colorScheme;
 
-    return FutureBuilder(
-        future: currentModelFetch,
-        builder: (context, asyncSnapshot) {
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
               Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
@@ -413,13 +424,21 @@ class _OllamaModelSelectorState extends ConsumerState<OllamaModelSelector> {
                                         onPressed: () async {
                                           final url = _lmStudioUrlController.text.trim();
                                           if (url.isNotEmpty) {
-                                            await _settingsService.setLmStudioBaseUrl(url);
-                                            LlmService().setLmStudioBaseUrl(url);
+                                            final messenger =
+                                                ScaffoldMessenger.of(context);
+                                            final surfaceColor =
+                                                Theme.of(context)
+                                                    .colorScheme
+                                                    .surface;
+                                            await _settingsService
+                                                .setLmStudioBaseUrl(url);
+                                            LlmService()
+                                                .setLmStudioBaseUrl(url);
                                             _loadModels('lmstudio');
                                             if (mounted) {
-                                              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                                              messenger.showSnackBar(SnackBar(
                                                 content: Text(l10n.apiKeySaved),
-                                                backgroundColor: Theme.of(context).colorScheme.surface,
+                                                backgroundColor: surfaceColor,
                                               ));
                                             }
                                           }
@@ -566,9 +585,9 @@ class _OllamaModelSelectorState extends ConsumerState<OllamaModelSelector> {
                             hintText: l10n.selectModel,
                             items: _models,
                             initialItem:
-                                _models.any((m) => m.name == asyncSnapshot.data)
+                                _models.any((m) => m.name == _selectedModelName)
                                     ? _models.firstWhere(
-                                        (m) => m.name == asyncSnapshot.data)
+                                        (m) => m.name == _selectedModelName)
                                     : null,
                             listItemBuilder:
                                 (context, item, isSelected, onItemSelect) {
@@ -634,7 +653,7 @@ class _OllamaModelSelectorState extends ConsumerState<OllamaModelSelector> {
                                     .read(settingsServiceProvider)
                                     .setAiModel(val.name);
                                 LlmService().setModel(val.name);
-                                setState(() {});
+                                setState(() => _selectedModelName = val.name);
                               }
                             },
                           ),
@@ -715,7 +734,6 @@ class _OllamaModelSelectorState extends ConsumerState<OllamaModelSelector> {
               ),
             ],
           );
-        });
   }
 }
 
@@ -1300,6 +1318,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 () => _maxConcurrentGlobalDownloads = newValue);
                             _settingsService
                                 .setMaxConcurrentGlobalDownloads(newValue);
+                            ref
+                                .read(downloadListProvider.notifier)
+                                .updateMaxConcurrent(newValue);
                           }
                         },
                       ),

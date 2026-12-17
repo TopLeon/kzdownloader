@@ -211,11 +211,10 @@ class _AudioPlayerBarState extends ConsumerState<AudioPlayerBar> {
                 children: [
                   IconButton(
                     onPressed: () {
-                      final currentPos = state.position;
-                      ref
-                          .read(audioPlayerServiceProvider)
-                          .player
-                          .seek(currentPos - const Duration(seconds: 10));
+                      final target = state.position - const Duration(seconds: 10);
+                      ref.read(audioPlayerServiceProvider).player.seek(
+                            target < Duration.zero ? Duration.zero : target,
+                          );
                     },
                     icon: const Icon(Icons.replay_10_rounded),
                     iconSize: 22,
@@ -245,11 +244,13 @@ class _AudioPlayerBarState extends ConsumerState<AudioPlayerBar> {
                   const SizedBox(width: 16),
                   IconButton(
                     onPressed: () {
-                      final currentPos = state.position;
-                      ref
-                          .read(audioPlayerServiceProvider)
-                          .player
-                          .seek(currentPos + const Duration(seconds: 10));
+                      final target = state.position + const Duration(seconds: 10);
+                      final maxDur = state.duration;
+                      ref.read(audioPlayerServiceProvider).player.seek(
+                            maxDur > Duration.zero && target > maxDur
+                                ? maxDur
+                                : target,
+                          );
                     },
                     icon: const Icon(Icons.forward_10_rounded),
                     iconSize: 22,
@@ -267,9 +268,10 @@ class _AudioPlayerBarState extends ConsumerState<AudioPlayerBar> {
 
   String _formatDuration(Duration duration) {
     String twoDigits(int n) => n.toString().padLeft(2, '0');
+    final hours = duration.inHours;
     final minutes = twoDigits(duration.inMinutes.remainder(60));
     final seconds = twoDigits(duration.inSeconds.remainder(60));
-    return '$minutes:$seconds';
+    return hours > 0 ? '$hours:$minutes:$seconds' : '$minutes:$seconds';
   }
 }
 
@@ -291,6 +293,7 @@ class _MarqueeTextState extends State<_MarqueeText>
     with SingleTickerProviderStateMixin {
   late ScrollController _scrollController;
   late AnimationController _animationController;
+  double _maxScroll = 0.0;
 
   @override
   void initState() {
@@ -300,7 +303,7 @@ class _MarqueeTextState extends State<_MarqueeText>
       vsync: this,
       duration:
           const Duration(seconds: 1), // Will be updated based on actual width
-    );
+    )..addListener(_onTick);
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scrollController.hasClients &&
@@ -310,39 +313,41 @@ class _MarqueeTextState extends State<_MarqueeText>
     });
   }
 
+  void _onTick() {
+    if (_scrollController.hasClients && _maxScroll > 0) {
+      _scrollController.jumpTo(_maxScroll * _animationController.value);
+    }
+  }
+
   void _startScrolling() async {
     if (!mounted) return;
     await Future.delayed(const Duration(seconds: 1));
-    if (!mounted) return;
+    if (!mounted || !_scrollController.hasClients) return;
 
-    // Calculate duration based on actual scroll distance for constant speed
-    // Speed: 10 pixels per second
     const pixelsPerSecond = 10.0;
     final maxScroll = _scrollController.position.maxScrollExtent;
-    final durationSeconds = maxScroll / pixelsPerSecond;
+    if (maxScroll <= 0) return;
+    _maxScroll = maxScroll;
+    final durationMs = ((maxScroll / pixelsPerSecond) * 1000).round().clamp(500, 600000);
 
-    _animationController.duration =
-        Duration(milliseconds: (durationSeconds * 1000).toInt());
+    _animationController.duration = Duration(milliseconds: durationMs);
     _animationController.repeat();
-    _animationController.addListener(() {
-      if (_scrollController.hasClients) {
-        final progress = _animationController.value;
-        _scrollController.jumpTo(maxScroll * progress);
-      }
-    });
   }
 
   @override
   void didUpdateWidget(_MarqueeText oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.text != widget.text) {
-      // Reset and recalculate animation when text changes
       _animationController.stop();
       _animationController.reset();
-      _scrollController.jumpTo(0);
+      _maxScroll = 0.0;
+      if (_scrollController.hasClients) {
+        _scrollController.jumpTo(0);
+      }
 
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_scrollController.hasClients &&
+        if (mounted &&
+            _scrollController.hasClients &&
             _scrollController.position.maxScrollExtent > 0) {
           _startScrolling();
         }
@@ -352,6 +357,7 @@ class _MarqueeTextState extends State<_MarqueeText>
 
   @override
   void dispose() {
+    _animationController.removeListener(_onTick);
     _scrollController.dispose();
     _animationController.dispose();
     super.dispose();

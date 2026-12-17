@@ -49,11 +49,15 @@ class M3U8ParseResult {
   /// Encryption info (only if media playlist with encryption)
   final M3U8Encryption? encryption;
 
+  /// Starting media sequence number (#EXT-X-MEDIA-SEQUENCE, defaults to 0)
+  final int mediaSequence;
+
   const M3U8ParseResult({
     required this.isMasterPlaylist,
     this.variants = const [],
     this.segments = const [],
     this.encryption,
+    this.mediaSequence = 0,
   });
 
   /// Total duration of all segments in seconds.
@@ -97,9 +101,11 @@ class M3U8Entry {
 
 /// Utility class for M3U8 playlist operations.
 class M3U8Utils {
+  static final _lineSplitRegex = RegExp(r'\r?\n');
+
   /// Parses M3U8 content and determines if it's a master or media playlist.
   static M3U8ParseResult parseHLS(String content) {
-    final lines = content.split(RegExp(r'\r?\n'));
+    final lines = content.split(_lineSplitRegex);
 
     // Check if this is a master playlist (contains #EXT-X-STREAM-INF)
     final hasMasterTags =
@@ -167,15 +173,24 @@ class M3U8Utils {
     final segments = <M3U8Segment>[];
     M3U8Encryption? encryption;
     double? pendingDuration;
+    int mediaSequence = 0;
 
     for (var line in lines) {
       line = line.trim();
       if (line.isEmpty || line == '#EXTM3U') continue;
 
+      if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+        final seqStr = line.substring('#EXT-X-MEDIA-SEQUENCE:'.length).trim();
+        mediaSequence = int.tryParse(seqStr) ?? 0;
+        continue;
+      }
+
       if (line.startsWith('#EXT-X-KEY:')) {
         final attrs = line.substring('#EXT-X-KEY:'.length);
         final method = _extractStringAttr(attrs, 'METHOD') ?? 'NONE';
-        if (method != 'NONE') {
+        if (method == 'NONE') {
+          encryption = null;
+        } else {
           encryption = M3U8Encryption(
             method: method,
             keyUri: _extractStringAttr(attrs, 'URI'),
@@ -208,6 +223,7 @@ class M3U8Utils {
       isMasterPlaylist: false,
       segments: segments,
       encryption: encryption,
+      mediaSequence: mediaSequence,
     );
   }
 
@@ -231,22 +247,14 @@ class M3U8Utils {
     return unquotedMatch?.group(1);
   }
 
-  /// Resolves relative URLs in M3U8 entries against a base URL.
+  /// Resolves relative URLs in M3U8 entries against a base URL using RFC 3986
+  /// resolution so query parameters (e.g. signed tokens) are preserved intact.
   static String resolveUrl(String baseUrl, String entryPath) {
     if (entryPath.startsWith('http://') || entryPath.startsWith('https://')) {
       return entryPath;
     }
 
-    final baseUri = Uri.parse(baseUrl);
-    if (entryPath.startsWith('/')) {
-      return baseUri.replace(path: entryPath).toString();
-    }
-
-    // Relative to base URL's directory
-    final basePath = baseUri.path;
-    final lastSlash = basePath.lastIndexOf('/');
-    final dir = lastSlash >= 0 ? basePath.substring(0, lastSlash + 1) : '/';
-    return baseUri.replace(path: '$dir$entryPath').toString();
+    return Uri.parse(baseUrl).resolve(entryPath).toString();
   }
 
   // =========================================================================
@@ -275,7 +283,7 @@ class M3U8Utils {
   /// Parses M3U8 content for music playlist import (simple #EXTINF + path).
   static List<M3U8Entry> parseM3U8(String content) {
     final entries = <M3U8Entry>[];
-    final lines = content.split(RegExp(r'\r?\n'));
+    final lines = content.split(_lineSplitRegex);
 
     String? pendingTitle;
     int? pendingDuration;

@@ -117,20 +117,24 @@ class _CategoryHeaderNewState extends ConsumerState<CategoryHeader> {
                     );
 
                     if (result != null && context.mounted) {
-                      final newTask = (await ref
+                      final newTask = await ref
                           .read(downloadListProvider.notifier)
                           .addTask(
                             result['url'],
                             result['provider'],
                             quality: result['quality'],
                             isAudio: result['isAudio'] as bool? ?? false,
-                            onlySummary: result['summarizeOnly'] as bool? ?? false,
-                            parallelDownloads: result['parallelDownloads'] as int?,
+                            onlySummary:
+                                result['summarizeOnly'] as bool? ?? false,
+                            parallelDownloads:
+                                result['parallelDownloads'] as int?,
                             selectedVideoIndices:
                                 result['selectedVideoIndices'] as Set<int>?,
-                          ))!;
+                          );
 
-                      widget.onTaskAdded?.call(newTask);
+                      if (newTask != null) {
+                        widget.onTaskAdded?.call(newTask);
+                      }
                     }
                   },
                   borderRadius: BorderRadius.circular(16),

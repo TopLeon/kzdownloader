@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:kzdownloader/core/services/db_service.dart';
 import 'package:kzdownloader/models/download_task.dart';
@@ -9,25 +10,35 @@ final playlistListProvider =
 
 class PlaylistNotifier extends Notifier<List<Playlist>> {
   late DbService _db;
+  StreamSubscription<List<Playlist>>? _subscription;
+  bool _disposed = false;
 
   @override
   List<Playlist> build() {
     _db = ref.watch(dbServiceProvider);
+    _disposed = false;
+
+    // Register dispose synchronously so it is never called after an async gap
+    ref.onDispose(() {
+      _disposed = true;
+      _subscription?.cancel();
+      _subscription = null;
+    });
+
     _loadPlaylists();
     return [];
   }
 
   Future<void> _loadPlaylists() async {
-    final playlists = await _db.getAllPlaylists();
-    state = playlists;
+    // Ensure Isar is initialized before watching playlists
+    await ref.read(dbInitProvider.future);
+    if (_disposed) return;
 
-    // Listen to changes
-    final subscription = _db.watchPlaylists().listen((playlists) {
-      state = playlists;
-    });
-
-    ref.onDispose(() {
-      subscription.cancel();
+    await _subscription?.cancel();
+    _subscription = _db.watchPlaylists().listen((playlists) {
+      if (!_disposed) {
+        state = playlists;
+      }
     });
   }
 

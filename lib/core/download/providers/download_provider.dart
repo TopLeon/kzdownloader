@@ -43,24 +43,28 @@ Future<void> dbInit(Ref ref) async {
   await _sanitizeZombieTasks(db);
 }
 
-// Resets tasks left in a running state after an app crash.
+// Resets tasks left in a running state after an app crash (single batch transaction).
 Future<void> _sanitizeZombieTasks(DbService db) async {
   final tasks = await db.getAllTasks();
+  final zombieIds = <int>[];
   for (var task in tasks) {
     if (task.downloadStatus == WorkStatus.running ||
         task.summaryStatus == WorkStatus.running) {
-      await db.updateTask(task.id, (t) {
-        if (t.downloadStatus == WorkStatus.running) {
-          t.downloadStatus = WorkStatus.paused;
-        }
-        if (t.summaryStatus == WorkStatus.running) {
-          t.summaryStatus = WorkStatus.paused;
-        }
-        t.downloadSpeed = null;
-        t.eta = null;
-        t.activeWorkers = 0;
-      });
+      zombieIds.add(task.id);
     }
+  }
+  if (zombieIds.isNotEmpty) {
+    await db.updateTasksBatch(zombieIds, (t) {
+      if (t.downloadStatus == WorkStatus.running) {
+        t.downloadStatus = WorkStatus.paused;
+      }
+      if (t.summaryStatus == WorkStatus.running) {
+        t.summaryStatus = WorkStatus.paused;
+      }
+      t.downloadSpeed = null;
+      t.eta = null;
+      t.activeWorkers = 0;
+    });
   }
 }
 
@@ -163,19 +167,34 @@ GlobalDownloadState globalDownloadStatus(Ref ref) {
 
 @riverpod
 class DownloadList extends _$DownloadList {
+  static const int _maxCacheEntries = 50;
+
   final DownloadManager _manager = DownloadManager();
 
   final Map<String, Future<UrlMetadata?>> _headRequestCache = {};
   final Map<String, Future<Map<String, dynamic>>> _ytMetadataCache = {};
+  String? _latestPrefetchUrl;
+
+  void _trimCache<T>(Map<String, T> cache) {
+    while (cache.length > _maxCacheEntries) {
+      cache.remove(cache.keys.first);
+    }
+  }
+
+  /// Immediately updates the global concurrency limit on the download queue.
+  void updateMaxConcurrent(int value) {
+    _manager.setMaxConcurrent(value);
+  }
 
   @override
   Stream<List<DownloadTask>> build() async* {
-    await ref.watch(dbInitProvider.future);
-    final db = ref.read(dbServiceProvider);
-    yield* db.watchTasks();
+    // Register onDispose BEFORE yield* because watchTasks() is an infinite stream
     ref.onDispose(() {
       _manager.pauseAll();
     });
+    await ref.watch(dbInitProvider.future);
+    final db = ref.read(dbServiceProvider);
+    yield* db.watchTasks();
   }
 
   // =========================================================================
@@ -215,9 +234,26 @@ class DownloadList extends _$DownloadList {
 
     final existingTask = await db.findTaskByUrl(url);
     if (existingTask != null) {
-      return _handleExistingTask(existingTask.id, db, finalCategory, provider,
-          format, quality, summarize, isAudio, onlySummary, summaryType,
-          selectedM3U8VariantIndex: selectedM3U8VariantIndex);
+      return _handleExistingTask(
+        existingTask.id,
+        db,
+        finalCategory,
+        provider,
+        format,
+        quality,
+        summarize,
+        isAudio,
+        onlySummary,
+        summaryType,
+        selectedM3U8VariantIndex: selectedM3U8VariantIndex,
+        parallelDownloads: parallelDownloads,
+        selectedVideoIndices: selectedVideoIndices,
+        maxWorkers: maxWorkers,
+        advancedDownloadPath: advancedDownloadPath,
+        advancedSpeedLimitBps: advancedSpeedLimitBps,
+        expectedChecksum: expectedChecksum,
+        checksumAlgorithm: checksumAlgorithm,
+      );
     }
 
     final task = DownloadTask()
@@ -280,18 +316,20 @@ class DownloadList extends _$DownloadList {
 
     final db = ref.read(dbServiceProvider);
 
-    // If it's a playlist container, cascade pause to children
+    // If it's a playlist container, cascade pause to children in a single transaction
     final task = await db.getTask(id);
     if (task != null && task.isPlaylistContainer) {
-      final children =
-          (await db.getAllTasks()).where((t) => t.playlistParentId == id);
-      for (var child in children) {
-        if (child.downloadStatus == WorkStatus.running ||
-            child.downloadStatus == WorkStatus.pending) {
-          await db.updateTask(child.id, (t) {
-            t.downloadStatus = WorkStatus.paused;
-          });
-        }
+      final children = await db.getTasksByPlaylistParent(id);
+      final childIds = children
+          .where((c) =>
+              c.downloadStatus == WorkStatus.running ||
+              c.downloadStatus == WorkStatus.pending)
+          .map((c) => c.id)
+          .toList();
+      if (childIds.isNotEmpty) {
+        await db.updateTasksBatch(childIds, (t) {
+          t.downloadStatus = WorkStatus.paused;
+        });
       }
     }
 
@@ -348,8 +386,7 @@ class DownloadList extends _$DownloadList {
 
     final task = await db.getTask(id);
     if (task != null && task.isPlaylistContainer) {
-      final children =
-          (await db.getAllTasks()).where((t) => t.playlistParentId == id);
+      final children = await db.getTasksByPlaylistParent(id);
       for (var child in children) {
         if (!child.downloadStatus.isFinished) await cancelTask(child.id);
       }
@@ -375,11 +412,8 @@ class DownloadList extends _$DownloadList {
 
     final task = await db.getTask(id);
     if (task != null && task.isPlaylistContainer) {
-      final children =
-          (await db.getAllTasks()).where((t) => t.playlistParentId == id);
-      for (var c in children) {
-        await db.deleteTask(c.id);
-      }
+      final children = await db.getTasksByPlaylistParent(id);
+      await db.deleteTasks(children.map((c) => c.id).toList());
     }
 
     await db.deleteTask(id);
@@ -402,9 +436,13 @@ class DownloadList extends _$DownloadList {
       bool onlySummary,
       String summaryType,
       {int? selectedM3U8VariantIndex,
+      int? parallelDownloads,
+      Set<int>? selectedVideoIndices,
       int? maxWorkers,
       String? advancedDownloadPath,
-      int? advancedSpeedLimitBps}) async {
+      int? advancedSpeedLimitBps,
+      String? expectedChecksum,
+      String? checksumAlgorithm}) async {
     final task = await db.getTask(taskId);
     if (task == null) return null;
 
@@ -427,6 +465,13 @@ class DownloadList extends _$DownloadList {
       t.createdAt = DateTime.now();
       t.errorMessage = null;
 
+      if (expectedChecksum != null && expectedChecksum.isNotEmpty) {
+        t.expectedChecksum = expectedChecksum.trim();
+        t.checksumAlgorithm = checksumAlgorithm ??
+            ChecksumVerifier.detectAlgorithm(expectedChecksum);
+        t.checksumResult = null;
+      }
+
       if (onlySummary) {
         t.downloadStatus = WorkStatus.none;
         t.summaryStatus = WorkStatus.pending;
@@ -446,15 +491,19 @@ class DownloadList extends _$DownloadList {
             summaryType: summaryType, skipMetadataRetrieval: true);
       }
     } else {
-      _startDownloadStrategy(taskId,
-          format: format,
-          quality: quality,
-          isAudio: isAudio,
-          summarize: summarize,
-          selectedM3U8VariantIndex: selectedM3U8VariantIndex,
-          maxWorkers: maxWorkers,
-          advancedDownloadPath: advancedDownloadPath,
-          advancedSpeedLimitBps: advancedSpeedLimitBps);
+      _startDownloadStrategy(
+        taskId,
+        format: format,
+        quality: quality,
+        isAudio: isAudio,
+        summarize: summarize,
+        selectedM3U8VariantIndex: selectedM3U8VariantIndex,
+        parallelDownloads: parallelDownloads,
+        selectedVideoIndices: selectedVideoIndices,
+        maxWorkers: maxWorkers,
+        advancedDownloadPath: advancedDownloadPath,
+        advancedSpeedLimitBps: advancedSpeedLimitBps,
+      );
     }
 
     return db.getTask(taskId);
@@ -533,114 +582,122 @@ class DownloadList extends _$DownloadList {
   }) async {
     final db = ref.read(dbServiceProvider);
 
-    await db.updateTask(taskId, (t) => t.downloadStatus = WorkStatus.running);
+    try {
+      await db.updateTask(taskId, (t) {
+        t.downloadStatus = WorkStatus.running;
+        t.startedAt ??= DateTime.now();
+      });
 
-    if (summarize) {
-      final freshTask = await db.getTask(taskId);
-      if (freshTask != null) {
-        ref.read(summaryManagerProvider.notifier).generateSummary(freshTask,
-            summaryType: freshTask.summaryType ?? 'short',
-            skipMetadataRetrieval: true);
+      if (summarize) {
+        final freshTask = await db.getTask(taskId);
+        if (freshTask != null) {
+          ref.read(summaryManagerProvider.notifier).generateSummary(freshTask,
+              summaryType: freshTask.summaryType ?? 'short',
+              skipMetadataRetrieval: true);
+        }
       }
-    }
 
-    final task = await db.getTask(taskId);
-    if (task == null) return;
+      final task = await db.getTask(taskId);
+      if (task == null) return;
 
-    DownloadStrategy strategy;
+      DownloadStrategy strategy;
 
-    // Resolve advanced speed limit: per-download override takes precedence
-    final effectiveSpeedLimitBps =
-        advancedSpeedLimitBps != null && advancedSpeedLimitBps > 0
-            ? advancedSpeedLimitBps
-            : null; // null = use strategy defaults (global setting)
+      // Resolve advanced speed limit: per-download override takes precedence
+      final effectiveSpeedLimitBps =
+          advancedSpeedLimitBps != null && advancedSpeedLimitBps > 0
+              ? advancedSpeedLimitBps
+              : null; // null = use strategy defaults (global setting)
 
-    // Check M3U8 by extension first
-    if (UrlUtils.isM3U8Playlist(task.url)) {
-      strategy = M3U8Strategy(taskId, db, ref,
-          selectedVariantIndex: selectedM3U8VariantIndex,
-          targetDirOverride: advancedDownloadPath,
-          speedLimitBpsOverride: effectiveSpeedLimitBps);
-    } else if (task.isPlaylistContainer ||
-        UrlUtils.isYouTubePlaylist(task.url)) {
-      final ytDlp = YtDlpService();
-      strategy = PlaylistStrategy(
-        taskId,
-        db,
-        ref,
-        ytDlp,
-        overrideParallelDownloads: parallelDownloads,
-        selectedVideoIndices: selectedVideoIndices ?? {},
-        targetDirOverride: advancedDownloadPath,
-        speedLimitBpsOverride: effectiveSpeedLimitBps,
-      );
-    } else if (UrlUtils.detectProvider(task.url) == 'yt-dlp' ||
-        task.provider == 'yt-dlp') {
-      final ytDlp = YtDlpService();
-      strategy = YtDlpStrategy(taskId, db, ref, ytDlp,
-          targetDirOverride: advancedDownloadPath,
-          speedLimitBpsOverride: effectiveSpeedLimitBps);
-    } else {
-      final meta = await _performHeadRequest(task.url);
-
-      // Check Content-Type for M3U8 (catches URLs without .m3u8 extension)
-      if (meta != null && UrlUtils.isM3U8ContentType(meta.contentType)) {
-        // Mark as playlist container and switch to M3U8 strategy
-        await db.updateTask(taskId, (t) {
-          t.isPlaylistContainer = true;
-          t.category = TaskCategory.video;
-        });
+      // Check M3U8 by extension first
+      if (UrlUtils.isM3U8Playlist(task.url)) {
         strategy = M3U8Strategy(taskId, db, ref,
             selectedVariantIndex: selectedM3U8VariantIndex,
             targetDirOverride: advancedDownloadPath,
             speedLimitBpsOverride: effectiveSpeedLimitBps);
-      } else {
-        if (meta != null) {
-          await db.updateTask(taskId, (t) {
-            if (meta.size > 0) {
-              t.totalSize = DownloadHelper.formatBytes(meta.size);
-            }
-            if (meta.remoteFileName != null &&
-                (t.title == null || t.title!.isEmpty)) {
-              t.title = FileUtils.sanitizeFilename(meta.remoteFileName!);
-            }
-          });
-        }
-
-        final size = meta?.size ?? 0;
-        final acceptRanges = meta?.acceptRanges ?? false;
-
-        // Disk space check for generic downloads with known size
-        if (size > 0) {
-          try {
-            final freeMB = await DiskSpace.getFreeDiskSpace;
-            if (freeMB != null) {
-              final requiredMB =
-                  (size / (1024 * 1024)).ceil() + 100; // +100MB safety margin
-              if (freeMB < requiredMB) {
-                throw Exception(
-                    'Insufficient disk space: ${freeMB.toStringAsFixed(0)} MB free, '
-                    '$requiredMB MB required');
-              }
-            }
-          } catch (e) {
-            if (e.toString().contains('Insufficient disk space')) rethrow;
-            debugPrint('[DownloadProvider] Disk space check skipped: $e');
-          }
-        }
-
-        strategy = IDMDownloadStrategy(taskId, db, ref,
-            knownSize: size,
-            knownAcceptRanges: acceptRanges,
-            maxWorkers: maxWorkers,
+      } else if (task.isPlaylistContainer ||
+          UrlUtils.isYouTubePlaylist(task.url)) {
+        final ytDlp = YtDlpService();
+        strategy = PlaylistStrategy(
+          taskId,
+          db,
+          ref,
+          ytDlp,
+          overrideParallelDownloads: parallelDownloads,
+          selectedVideoIndices: selectedVideoIndices ?? {},
+          targetDirOverride: advancedDownloadPath,
+          speedLimitBpsOverride: effectiveSpeedLimitBps,
+        );
+      } else if (UrlUtils.detectProvider(task.url) == 'yt-dlp' ||
+          task.provider == 'yt-dlp') {
+        final ytDlp = YtDlpService();
+        strategy = YtDlpStrategy(taskId, db, ref, ytDlp,
             targetDirOverride: advancedDownloadPath,
             speedLimitBpsOverride: effectiveSpeedLimitBps);
+      } else {
+        final meta = await _performHeadRequest(task.url);
+
+        // Check Content-Type for M3U8 (catches URLs without .m3u8 extension)
+        if (meta != null && UrlUtils.isM3U8ContentType(meta.contentType)) {
+          // Mark as playlist container and switch to M3U8 strategy
+          await db.updateTask(taskId, (t) {
+            t.isPlaylistContainer = true;
+            t.category = TaskCategory.video;
+          });
+          strategy = M3U8Strategy(taskId, db, ref,
+              selectedVariantIndex: selectedM3U8VariantIndex,
+              targetDirOverride: advancedDownloadPath,
+              speedLimitBpsOverride: effectiveSpeedLimitBps);
+        } else {
+          if (meta != null) {
+            await db.updateTask(taskId, (t) {
+              if (meta.size > 0) {
+                t.totalSize = DownloadHelper.formatBytes(meta.size);
+              }
+              if (meta.remoteFileName != null &&
+                  (t.title == null || t.title!.isEmpty)) {
+                t.title = FileUtils.sanitizeFilename(meta.remoteFileName!);
+              }
+            });
+          }
+
+          final size = meta?.size ?? 0;
+          final acceptRanges = meta?.acceptRanges ?? false;
+
+          // Disk space check for generic downloads with known size
+          if (size > 0) {
+            try {
+              final targetPath = advancedDownloadPath ??
+                  await SettingsService().getDownloadPath();
+              final freeMB = (targetPath != null && targetPath.isNotEmpty)
+                  ? (await DiskSpace.getFreeDiskSpaceForPath(targetPath) ??
+                      await DiskSpace.getFreeDiskSpace)
+                  : await DiskSpace.getFreeDiskSpace;
+              if (freeMB != null) {
+                final requiredMB =
+                    (size / (1024 * 1024)).ceil() + 100; // +100MB safety margin
+                if (freeMB < requiredMB) {
+                  throw Exception(
+                      'Insufficient disk space: ${freeMB.toStringAsFixed(0)} MB free, '
+                      '$requiredMB MB required');
+                }
+              }
+            } catch (e) {
+              if (e.toString().contains('Insufficient disk space')) rethrow;
+              debugPrint('[DownloadProvider] Disk space check skipped: $e');
+            }
+          }
+
+          strategy = IDMDownloadStrategy(taskId, db, ref,
+              knownSize: size,
+              knownAcceptRanges: acceptRanges,
+              maxWorkers: maxWorkers,
+              targetDirOverride: advancedDownloadPath,
+              speedLimitBpsOverride: effectiveSpeedLimitBps);
+        }
       }
-    }
 
-    _manager.register(taskId, strategy);
+      _manager.register(taskId, strategy);
 
-    try {
       await strategy.start(format: format, quality: quality, isAudio: isAudio);
 
       // Checksum verification after successful download
@@ -666,13 +723,16 @@ class DownloadList extends _$DownloadList {
         }
       }
     } catch (e) {
-      debugPrint('[DownloadProvider] Strategy error for task $taskId: $e');
-      await db.updateTask(taskId, (t) {
-        t.downloadStatus = WorkStatus.failed;
-        t.errorMessage = e.toString();
-      });
+      final msg = e.toString().toLowerCase();
+      if (!msg.contains('paused') && !msg.contains('cancel')) {
+        debugPrint('[DownloadProvider] Strategy error for task $taskId: $e');
+        await db.updateTask(taskId, (t) {
+          t.downloadStatus = WorkStatus.failed;
+          t.errorMessage = e.toString();
+        });
+      }
     } finally {
-      // Notify queue that this download slot is free
+      // Always notify queue that this download slot is free
       _manager.onComplete(taskId);
     }
   }
@@ -695,11 +755,15 @@ class DownloadList extends _$DownloadList {
     if (url.trim().isEmpty) return;
     if (UrlUtils.detectProvider(url) == 'yt-dlp') return;
 
-    // Update prefetch status
+    _latestPrefetchUrl = url;
     ref.read(prefetchStatusProvider.notifier).setStatus(PrefetchStatus.loading);
 
     if (!_headRequestCache.containsKey(url)) {
       _performHeadRequest(url).then((meta) {
+        if (meta == null) {
+          _headRequestCache.remove(url);
+        }
+        if (_latestPrefetchUrl != url) return;
         if (meta != null) {
           // Check if it's M3U8 by content type
           if (UrlUtils.isM3U8ContentType(meta.contentType)) {
@@ -727,6 +791,7 @@ class DownloadList extends _$DownloadList {
   }
 
   void prefetchM3U8Metadata(String url) async {
+    _latestPrefetchUrl = url;
     ref.read(prefetchStatusProvider.notifier).setStatus(PrefetchStatus.loading);
 
     try {
@@ -739,6 +804,8 @@ class DownloadList extends _$DownloadList {
         url,
         settings: settings,
       );
+
+      if (_latestPrefetchUrl != url) return;
 
       if (response.statusCode >= 200 && response.statusCode < 300) {
         final bodyText = response.body;
@@ -770,7 +837,11 @@ class DownloadList extends _$DownloadList {
       }
     } catch (e) {
       debugPrint('[DownloadProvider] M3U8 prefetch error: $e');
-      ref.read(prefetchStatusProvider.notifier).setStatus(PrefetchStatus.error);
+      if (_latestPrefetchUrl == url) {
+        ref
+            .read(prefetchStatusProvider.notifier)
+            .setStatus(PrefetchStatus.error);
+      }
     }
   }
 
@@ -778,6 +849,8 @@ class DownloadList extends _$DownloadList {
   void prefetchVideoMetadata(String url) {
     if (url.trim().isEmpty) return;
     if (UrlUtils.detectProvider(url) != 'yt-dlp') return;
+    _latestPrefetchUrl = url;
+
     if (_ytMetadataCache.containsKey(url)) {
       ref.read(prefetchStatusProvider.notifier).setStatus(PrefetchStatus.ready);
       return;
@@ -793,6 +866,7 @@ class DownloadList extends _$DownloadList {
           isPlaylist ? ytDlp.getPlaylistMetadata(url) : ytDlp.getMetadata(url);
 
       _ytMetadataCache[url] = future;
+      _trimCache(_ytMetadataCache);
 
       future.then((metadata) {
         // Extract formats list
@@ -832,19 +906,27 @@ class DownloadList extends _$DownloadList {
         );
 
         ref.read(prefetchedMetadataProvider.notifier).set(url, prefetchedData);
-        ref
-            .read(prefetchStatusProvider.notifier)
-            .setStatus(PrefetchStatus.ready);
+        if (_latestPrefetchUrl == url) {
+          ref
+              .read(prefetchStatusProvider.notifier)
+              .setStatus(PrefetchStatus.ready);
+        }
       }).catchError((e) {
         debugPrint('[DownloadProvider] Prefetch error for $url: $e');
         _ytMetadataCache.remove(url);
-        ref
-            .read(prefetchStatusProvider.notifier)
-            .setStatus(PrefetchStatus.error);
+        if (_latestPrefetchUrl == url) {
+          ref
+              .read(prefetchStatusProvider.notifier)
+              .setStatus(PrefetchStatus.error);
+        }
         return null;
       });
     } catch (_) {
-      ref.read(prefetchStatusProvider.notifier).setStatus(PrefetchStatus.error);
+      if (_latestPrefetchUrl == url) {
+        ref
+            .read(prefetchStatusProvider.notifier)
+            .setStatus(PrefetchStatus.error);
+      }
     }
   }
 
@@ -869,6 +951,7 @@ class DownloadList extends _$DownloadList {
             ? ytDlp.getPlaylistMetadata(url)
             : ytDlp.getMetadata(url);
         _ytMetadataCache[url] = future;
+        _trimCache(_ytMetadataCache);
         metadata = await future;
       }
 
@@ -885,7 +968,7 @@ class DownloadList extends _$DownloadList {
       await db.updateTask(taskId, (t) {
         t.title = metadata['title'];
         t.thumbnail = metadata['thumbnail'];
-        t.channelId = metadata['channelId'];
+        t.channelId = metadata['channel_id'] ?? metadata['channelId'];
         t.channelName = metadata['channel'] ?? metadata['uploader'];
         t.cachedDescription = metadata['description'] ?? '';
         t.stepDetailsJson = jsonEncode(details);
@@ -939,14 +1022,35 @@ class DownloadList extends _$DownloadList {
     });
 
     _headRequestCache[url] = future;
+    _trimCache(_headRequestCache);
     return future;
   }
 
+  static final _rfc5987Regex = RegExp(
+    r"filename\*\s*=\s*(?:UTF-8|utf-8)?''([^;\r\n]+)",
+  );
+  static final _quotedFilenameRegex = RegExp(r'filename\s*=\s*"([^"]+)"');
+  static final _unquotedFilenameRegex = RegExp(r'filename\s*=\s*([^;\s]+)');
+
   String? _parseFileNameFromHeader(String? contentDisposition) {
     if (contentDisposition == null) return null;
-    final nameRegex = RegExp(r'filename="?([^"]+)"?');
-    final match = nameRegex.firstMatch(contentDisposition);
-    if (match != null) return match.group(1);
+
+    // Prefer RFC 5987 UTF-8 encoded filename*
+    final rfcMatch = _rfc5987Regex.firstMatch(contentDisposition);
+    if (rfcMatch != null) {
+      try {
+        return Uri.decodeComponent(rfcMatch.group(1)!.trim());
+      } catch (_) {
+        return rfcMatch.group(1)!.trim();
+      }
+    }
+
+    final quotedMatch = _quotedFilenameRegex.firstMatch(contentDisposition);
+    if (quotedMatch != null) return quotedMatch.group(1)?.trim();
+
+    final unquotedMatch = _unquotedFilenameRegex.firstMatch(contentDisposition);
+    if (unquotedMatch != null) return unquotedMatch.group(1)?.trim();
+
     return null;
   }
 
@@ -970,21 +1074,18 @@ class DownloadList extends _$DownloadList {
   /// Pauses all running tasks.
   Future<void> pauseAllTasks() async {
     final db = ref.read(dbServiceProvider);
-    final tasks = await db.getAllTasks();
+    final tasks = await db.getTasksByDownloadStatus(WorkStatus.running);
     for (final task in tasks) {
-      if (task.downloadStatus == WorkStatus.running) {
-        await pauseTask(task.id);
-      }
+      await pauseTask(task.id);
     }
   }
 
   /// Resumes all paused tasks.
   Future<void> resumeAllTasks() async {
     final db = ref.read(dbServiceProvider);
-    final tasks = await db.getAllTasks();
+    final tasks = await db.getTasksByDownloadStatus(WorkStatus.paused);
     for (final task in tasks) {
-      if (task.downloadStatus == WorkStatus.paused &&
-          task.playlistParentId == null) {
+      if (task.playlistParentId == null) {
         await resumeTask(task.id);
       }
     }

@@ -80,6 +80,7 @@ class _InputOptionsPanelState extends State<InputOptionsPanel>
   late final Animation<double> _advancedExpand;
   late final Animation<double> _advancedFade;
   late final TextEditingController _speedController;
+  late final TextEditingController _checksumController;
 
   @override
   void initState() {
@@ -104,12 +105,27 @@ class _InputOptionsPanelState extends State<InputOptionsPanel>
           ? '${widget.advancedSpeedLimitKbps}'
           : '',
     );
+    _checksumController = TextEditingController(text: widget.expectedChecksum);
+  }
+
+  @override
+  void didUpdateWidget(covariant InputOptionsPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.expectedChecksum != _checksumController.text) {
+      _checksumController.value = TextEditingValue(
+        text: widget.expectedChecksum,
+        selection: TextSelection.collapsed(
+          offset: widget.expectedChecksum.length,
+        ),
+      );
+    }
   }
 
   @override
   void dispose() {
     _advancedController.dispose();
     _speedController.dispose();
+    _checksumController.dispose();
     super.dispose();
   }
 
@@ -172,7 +188,7 @@ class _InputOptionsPanelState extends State<InputOptionsPanel>
                       // ── Advanced panel (animated) ──────────────────
                       SizeTransition(
                         sizeFactor: _advancedExpand,
-                        axisAlignment: -1,
+                        alignment: Alignment.topCenter,
                         child: FadeTransition(
                           opacity: _advancedFade,
                           child: Padding(
@@ -252,10 +268,7 @@ class _InputOptionsPanelState extends State<InputOptionsPanel>
                 ),
                 child: TextField(
                   cursorHeight: 12,
-                  controller: TextEditingController(
-                      text: widget.expectedChecksum)
-                    ..selection = TextSelection.fromPosition(
-                        TextPosition(offset: widget.expectedChecksum.length)),
+                  controller: _checksumController,
                   style: GoogleFonts.robotoMono(
                     fontSize: 12,
                     color: cs.onSurface,

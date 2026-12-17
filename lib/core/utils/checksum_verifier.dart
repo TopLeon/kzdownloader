@@ -1,28 +1,29 @@
 import 'dart:io';
+import 'dart:isolate';
 import 'package:crypto/crypto.dart';
-import 'package:flutter/foundation.dart';
 
-/// Verifies file checksums using MD5 or SHA256.
+/// Verifies file checksums using MD5 or SHA256 with constant-memory streaming.
 class ChecksumVerifier {
+  static final _hexRegex = RegExp(r'^[a-f0-9]+$');
+
   /// Auto-detect algorithm from hash length.
   /// MD5 = 32 hex chars, SHA256 = 64 hex chars.
   static String? detectAlgorithm(String hash) {
     final cleaned = hash.trim().toLowerCase();
-    if (cleaned.length == 32 && RegExp(r'^[a-f0-9]+$').hasMatch(cleaned)) {
+    if (cleaned.length == 32 && _hexRegex.hasMatch(cleaned)) {
       return 'md5';
-    } else if (cleaned.length == 64 &&
-        RegExp(r'^[a-f0-9]+$').hasMatch(cleaned)) {
+    } else if (cleaned.length == 64 && _hexRegex.hasMatch(cleaned)) {
       return 'sha256';
     }
     return null;
   }
 
   /// Compute checksum of a file using the specified algorithm.
-  /// Runs in a separate isolate to avoid blocking the UI.
+  /// Streams chunks in a background isolate to avoid blocking UI and prevent OOM on large files.
   static Future<String> computeChecksum(
       String filePath, String algorithm) async {
-    return compute(_computeChecksumSync,
-        _ChecksumArgs(filePath, algorithm.trim().toLowerCase()));
+    final algo = algorithm.trim().toLowerCase();
+    return Isolate.run(() => _computeChecksumStreaming(filePath, algo));
   }
 
   /// Verify a file against an expected checksum.
@@ -34,27 +35,26 @@ class ChecksumVerifier {
     return computed == expected ? 'match' : 'mismatch';
   }
 
-  static String _computeChecksumSync(_ChecksumArgs args) {
-    final file = File(args.filePath);
-    if (!file.existsSync()) {
-      throw Exception('File not found: ${args.filePath}');
+  static Future<String> _computeChecksumStreaming(
+      String filePath, String algorithm) async {
+    final file = File(filePath);
+    if (!await file.exists()) {
+      throw Exception('File not found: $filePath');
     }
 
-    final bytes = file.readAsBytesSync();
-
-    switch (args.algorithm) {
+    final Hash hasher;
+    switch (algorithm) {
       case 'md5':
-        return md5.convert(bytes).toString();
+        hasher = md5;
+        break;
       case 'sha256':
-        return sha256.convert(bytes).toString();
+        hasher = sha256;
+        break;
       default:
-        throw Exception('Unsupported algorithm: ${args.algorithm}');
+        throw Exception('Unsupported algorithm: $algorithm');
     }
-  }
-}
 
-class _ChecksumArgs {
-  final String filePath;
-  final String algorithm;
-  _ChecksumArgs(this.filePath, this.algorithm);
+    final digest = await hasher.bind(file.openRead()).first;
+    return digest.toString();
+  }
 }

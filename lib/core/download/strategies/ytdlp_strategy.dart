@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:kzdownloader/core/download/logic/yt_dlp_service.dart';
@@ -46,13 +47,26 @@ class YtDlpStrategy extends DownloadStrategy {
       final globalLimit = await settings.getGlobalSpeedLimitBps();
       final speedLimitBps = speedLimitBpsOverride ?? globalLimit;
 
-      // Resolve file name
+      // Resolve file name (only strip known media extensions, not dots in titles like "v2.0")
       String? sanitizedFilename;
       if (task.title != null && task.title!.isNotEmpty) {
         sanitizedFilename = FileUtils.sanitizeFilename(task.title!);
-        if (sanitizedFilename.contains('.')) {
-          sanitizedFilename = sanitizedFilename.substring(
-              0, sanitizedFilename.lastIndexOf('.'));
+        const mediaExts = {
+          '.mp4',
+          '.mkv',
+          '.webm',
+          '.mp3',
+          '.m4a',
+          '.ogg',
+          '.wav',
+          '.flac',
+          '.avi',
+          '.mov',
+        };
+        final dotIdx = sanitizedFilename.lastIndexOf('.');
+        if (dotIdx > 0 &&
+            mediaExts.contains(sanitizedFilename.substring(dotIdx).toLowerCase())) {
+          sanitizedFilename = sanitizedFilename.substring(0, dotIdx);
         }
       }
 
@@ -81,28 +95,28 @@ class YtDlpStrategy extends DownloadStrategy {
       );
 
       _stdoutSub = _process!.stdout
-          .transform(const SystemEncoding().decoder)
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
           .listen((line) {
         if (_isCancelled) return;
-        for (var l in line.split('\n')) {
-          l = l.trim();
-          if (l.isEmpty) continue;
+        final trimmed = line.trim();
+        if (trimmed.isEmpty) return;
 
-          // Parse progress — keys must match what the UI expects
-          final progress = _service.parseProgress(l);
-          if (progress != null) {
-            updateProgress({
-              'progress': (progress['progress'] ?? 0.0) / 100.0,
-              'downloadSpeed': progress['speed'],
-              'eta': progress['eta'],
-              'totalSize': progress['totalSize'],
-            });
-          }
+        // Parse progress — keys must match what the UI expects
+        final progress = _service.parseProgress(trimmed);
+        if (progress != null) {
+          updateProgress({
+            'progress': (progress['progress'] ?? 0.0) / 100.0,
+            'downloadSpeed': progress['speed'],
+            'eta': progress['eta'],
+            'totalSize': progress['totalSize'],
+          });
         }
       });
 
       _stderrSub = _process!.stderr
-          .transform(const SystemEncoding().decoder)
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
           .listen((line) {
         if (_isCancelled) return;
         debugPrint('yt-dlp stderr: $line');
@@ -155,15 +169,20 @@ class YtDlpStrategy extends DownloadStrategy {
       final searchName = baseName ?? task.title ?? '';
       if (searchName.isEmpty) return;
 
-      final files = await dir
-          .list()
-          .where((e) => e is File && e.path.contains(searchName))
-          .toList();
+      final matchedFiles = <(File, DateTime)>[];
+      await for (final entity in dir.list()) {
+        if (entity is File) {
+          final name = entity.path.split(Platform.pathSeparator).last;
+          if (name.startsWith(searchName)) {
+            final stat = await entity.stat();
+            matchedFiles.add((entity, stat.modified));
+          }
+        }
+      }
 
-      if (files.isNotEmpty) {
-        files.sort(
-            (a, b) => b.statSync().modified.compareTo(a.statSync().modified));
-        await db.updateFilePath(taskId, files.first.path, targetDir);
+      if (matchedFiles.isNotEmpty) {
+        matchedFiles.sort((a, b) => b.$2.compareTo(a.$2));
+        await db.updateFilePath(taskId, matchedFiles.first.$1.path, targetDir);
       }
     } catch (e) {
       debugPrint('File scan failed: $e');

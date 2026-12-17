@@ -51,6 +51,7 @@ class _VideoQnAViewState extends ConsumerState<VideoQnAView> {
 
   Future<void> _copyToClipboard(DownloadTask task) async {
     await Clipboard.setData(ClipboardData(text: task.summary ?? ''));
+    if (!mounted) return;
     setState(() {
       _isCopied = true;
     });
@@ -380,7 +381,8 @@ class _VideoQnAViewState extends ConsumerState<VideoQnAView> {
     }
 
     return ListView.builder(
-      scrollCacheExtent: ScrollCacheExtent.pixels(2000), key: const ValueKey('ChatList'),
+      scrollCacheExtent: const ScrollCacheExtent.pixels(2000),
+      key: const ValueKey('ChatList'),
       controller: _chatScrollController,
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
       itemCount: messages.length,

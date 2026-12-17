@@ -50,9 +50,8 @@ class IDMDownloadStrategy extends DownloadStrategy {
       String filePath;
       if (targetDirOverride != null) {
         // Build path in override directory without touching global settings
-        final t = await db.getTask(taskId);
-        final filename = (t?.title != null && t!.title!.isNotEmpty)
-            ? FileUtils.sanitizeFilename(t.title!)
+        final filename = (task.title != null && task.title!.isNotEmpty)
+            ? FileUtils.sanitizeFilename(task.title!)
             : 'download_${DateTime.now().millisecondsSinceEpoch}.bin';
         filePath = '$targetDirOverride${Platform.pathSeparator}$filename';
         await db.updateFilePath(taskId, filePath, targetDirOverride!);
@@ -77,16 +76,14 @@ class IDMDownloadStrategy extends DownloadStrategy {
         final host = await settings.getProxyHost();
         final port = await settings.getProxyPort();
         if (host.isNotEmpty && port > 0) {
+          final username = await settings.getProxyUsername();
+          final password = await settings.getProxyPassword();
           proxyConfig = ProxyConfig(
             host: host,
             port: port,
             type: await settings.getProxyType(),
-            username: (await settings.getProxyUsername()).isNotEmpty
-                ? await settings.getProxyUsername()
-                : null,
-            password: (await settings.getProxyPassword()).isNotEmpty
-                ? await settings.getProxyPassword()
-                : null,
+            username: username.isNotEmpty ? username : null,
+            password: password.isNotEmpty ? password : null,
           );
         }
       }
@@ -186,12 +183,18 @@ class IDMDownloadStrategy extends DownloadStrategy {
     await _statusSub?.cancel();
     await _downloader?.pause();
 
-    // Clean up meta files
+    // Clean up meta files (both kz_meta temp dir and sidecar fallback)
     try {
       final task = await db.getTask(taskId);
       if (task?.filePath != null) {
-        final metaFile = File('${task!.filePath!}.meta');
-        if (await metaFile.exists()) await metaFile.delete();
+        final sidecarMeta = File('${task!.filePath!}.meta');
+        if (await sidecarMeta.exists()) await sidecarMeta.delete();
+
+        final tempDir = await getTemporaryDirectory();
+        final fileName = task.filePath!.split(Platform.pathSeparator).last;
+        final tempMeta = File(
+            '${tempDir.path}${Platform.pathSeparator}kz_meta${Platform.pathSeparator}$fileName.meta');
+        if (await tempMeta.exists()) await tempMeta.delete();
       }
     } catch (e) {
       debugPrint('Meta cleanup failed: $e');

@@ -52,7 +52,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WindowListener {
   bool _showInitialAnimation = true;
 
   DownloadTask? _selectedTask;
-  final ValueNotifier<Offset> _mousePosNotifier = ValueNotifier(Offset.zero);
 
   int? _lastSelectedVideoId;
   int? _lastSelectedGenericId;
@@ -85,19 +84,22 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WindowListener {
   void _onTextChanged() {
     final text = _controller.text;
     final provider = UrlUtils.detectProvider(text);
-    setState(() {
-      _showVideoOptions = provider == 'yt-dlp' && text.isNotEmpty;
-    });
+    final shouldShow = provider == 'yt-dlp' && text.isNotEmpty;
+    if (shouldShow != _showVideoOptions) {
+      setState(() {
+        _showVideoOptions = shouldShow;
+      });
+    }
   }
 
   @override
   void onWindowClose() async {
-    final tasks = await ref.read(downloadListProvider.future);
-    for (var task in tasks) {
-      if (task.downloadStatus == WorkStatus.running) {
-        await ref.read(downloadListProvider.notifier).pauseTask(task.id);
-      }
-    }
+    try {
+      await ref
+          .read(downloadListProvider.notifier)
+          .pauseAllTasks()
+          .timeout(const Duration(seconds: 5));
+    } catch (_) {}
 
     await windowManager.destroy();
   }
@@ -144,7 +146,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WindowListener {
     _controller.removeListener(_onTextChanged);
     _controller.dispose();
     _inputFocusNode.dispose();
-    _mousePosNotifier.dispose();
 
     super.dispose();
   }
@@ -163,7 +164,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WindowListener {
     // Use selected quality directly
     final String q = _selectedQuality;
 
-    final newTask = (await ref.read(downloadListProvider.notifier).addTask(
+    final newTask = await ref.read(downloadListProvider.notifier).addTask(
           url,
           provider,
           quality: q,
@@ -184,9 +185,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WindowListener {
               _advancedSpeedLimitKbps != null && _advancedSpeedLimitKbps! > 0
                   ? _advancedSpeedLimitKbps! * 1024
                   : null,
-        ))!;
+        );
+
+    if (newTask == null || !mounted) return;
 
     ref.read(selectedCategoryProvider.notifier).setCategory(newTask.category);
+    ref.read(videoChatProvider.notifier).selectVideo(newTask);
+    _controller.clear();
     setState(() {
       _isSummaryMode = false;
       _isAudio = false;
@@ -196,12 +201,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WindowListener {
       _checksumAlgorithm = 'MD5';
       _parallelDownloads = 3;
       _selectedVideoIndices = {};
-    });
-
-    _controller.clear();
-
-    ref.read(videoChatProvider.notifier).selectVideo(newTask);
-    setState(() {
       _selectedTask = newTask;
       if (newTask.category == TaskCategory.video) {
         _lastSelectedVideoId = newTask.id;

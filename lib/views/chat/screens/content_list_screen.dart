@@ -70,17 +70,36 @@ class _ContentListScreenState extends ConsumerState<ContentListScreen> {
 
         final groupedItems = <dynamic>[];
         if (tasks.isNotEmpty) {
+          final dateFormat =
+              DateFormat.yMMMMd(Localizations.localeOf(context).toString());
           String? lastDate;
           for (var task in tasks) {
-            final dateStr =
-                DateFormat.yMMMMd(Localizations.localeOf(context).toString())
-                    .format(task.createdAt);
+            final dateStr = dateFormat.format(task.createdAt);
             if (lastDate != dateStr) {
               groupedItems.add(dateStr);
               lastDate = dateStr;
             }
             groupedItems.add(task);
           }
+        }
+
+        Widget buildScrollableList() {
+          if (tasks.isEmpty) {
+            return Center(
+              child: Text(
+                l10n.noResultsFound,
+                style: const TextStyle(fontSize: 14),
+              ),
+            );
+          }
+          return CustomScrollView(
+            slivers: [
+              SliverToBoxAdapter(
+                child: _buildSectionHeader(colorScheme, l10n),
+              ),
+              _buildTaskSliverList(groupedItems, colorScheme, l10n),
+            ],
+          );
         }
 
         // Different layout for macOS vs Windows/Linux
@@ -97,21 +116,7 @@ class _ContentListScreenState extends ConsumerState<ContentListScreen> {
                       onTaskAdded: widget.onTaskSelected,
                       onAddUrl: widget.onAddUrl,
                     ),
-                    Expanded(
-                      child: tasks.isEmpty
-                          ? Center(
-                              child: Text(
-                              l10n.noResultsFound,
-                              style: const TextStyle(fontSize: 14),
-                            ))
-                          : ListView(
-                              shrinkWrap: true,
-                              children: [
-                                _buildSectionHeader(colorScheme, l10n),
-                                _buildTaskList(groupedItems, colorScheme, l10n),
-                              ],
-                            ),
-                    ),
+                    Expanded(child: buildScrollableList()),
                   ],
                 ),
               ),
@@ -131,20 +136,7 @@ class _ContentListScreenState extends ConsumerState<ContentListScreen> {
               Expanded(
                 child: Row(
                   children: [
-                    Expanded(
-                      child: tasks.isEmpty
-                          ? Center(
-                              child: Text(
-                              l10n.noResultsFound,
-                              style: const TextStyle(fontSize: 14),
-                            ))
-                          : ListView(
-                              children: [
-                                _buildSectionHeader(colorScheme, l10n),
-                                _buildTaskList(groupedItems, colorScheme, l10n),
-                              ],
-                            ),
-                    ),
+                    Expanded(child: buildScrollableList()),
                     _buildDetailPane(allTasks, l10n),
                   ],
                 ),
@@ -245,78 +237,77 @@ class _ContentListScreenState extends ConsumerState<ContentListScreen> {
     );
   }
 
-  Widget _buildTaskList(List<dynamic> groupedItems, ColorScheme colorScheme,
-      AppLocalizations l10n) {
-    return ListView.builder(
-      key: ValueKey('task_list_${groupedItems.length}'),
+  Widget _buildTaskSliverList(List<dynamic> groupedItems,
+      ColorScheme colorScheme, AppLocalizations l10n) {
+    return SliverPadding(
       padding: const EdgeInsets.only(left: 24, right: 24, top: 0, bottom: 16),
-      itemCount: groupedItems.length,
-      physics: const NeverScrollableScrollPhysics(),
-      shrinkWrap: true,
-      itemBuilder: (context, index) {
-        if (index >= groupedItems.length) {
-          return const SizedBox.shrink();
-        }
-        final item = groupedItems[index];
+      sliver: SliverList.builder(
+        itemCount: groupedItems.length,
+        itemBuilder: (context, index) {
+          if (index >= groupedItems.length) {
+            return const SizedBox.shrink();
+          }
+          final item = groupedItems[index];
 
-        if (item is String) {
-          return Padding(
-            padding: const EdgeInsets.only(top: 16, bottom: 12),
-            child: Row(
-              children: [
-                Text(
-                  item,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.primary,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 14,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Divider(
-                    color: Theme.of(context)
-                        .colorScheme
-                        .outlineVariant
-                        .withValues(alpha: 0.5),
-                  ),
-                ),
-              ],
-            ),
-          );
-        } else if (item is DownloadTask) {
-          final task = item;
-          final isSelected = widget.selectedTask?.id == task.id;
-          final staggerDelay = (index * 35).clamp(0, 420);
-
-          return _AnimatedListItem(
-            key: ValueKey('anim_${task.id}'),
-            delayMs: staggerDelay,
-            child: Padding(
-              padding: const EdgeInsets.only(bottom: 8.0),
-              child: task.isPlaylistContainer
-                  ? ytplaylist.YouTubePlaylistCard(
-                      playlist: task,
-                      isSelected: isSelected,
-                      onTap: () => widget.onTaskSelected(task),
-                    )
-                  : InkWell(
-                      onTap: () {
-                        ref.read(videoChatProvider.notifier).selectVideo(task);
-                        widget.onTaskSelected(task);
-                      },
-                      borderRadius: BorderRadius.circular(16),
-                      child: DownloadCard(
-                        task: task,
-                        hideActions: true,
-                        isSelected: isSelected,
-                      ),
+          if (item is String) {
+            return Padding(
+              padding: const EdgeInsets.only(top: 16, bottom: 12),
+              child: Row(
+                children: [
+                  Text(
+                    item,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.primary,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 14,
                     ),
-            ),
-          );
-        }
-        return const SizedBox.shrink();
-      },
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Divider(
+                      color: Theme.of(context)
+                          .colorScheme
+                          .outlineVariant
+                          .withValues(alpha: 0.5),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          } else if (item is DownloadTask) {
+            final task = item;
+            final isSelected = widget.selectedTask?.id == task.id;
+            final staggerDelay = (index * 35).clamp(0, 420);
+
+            return _AnimatedListItem(
+              key: ValueKey('anim_${task.id}'),
+              delayMs: staggerDelay,
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: 8.0),
+                child: task.isPlaylistContainer
+                    ? ytplaylist.YouTubePlaylistCard(
+                        playlist: task,
+                        isSelected: isSelected,
+                        onTap: () => widget.onTaskSelected(task),
+                      )
+                    : InkWell(
+                        onTap: () {
+                          ref.read(videoChatProvider.notifier).selectVideo(task);
+                          widget.onTaskSelected(task);
+                        },
+                        borderRadius: BorderRadius.circular(16),
+                        child: DownloadCard(
+                          task: task,
+                          hideActions: true,
+                          isSelected: isSelected,
+                        ),
+                      ),
+              ),
+            );
+          }
+          return const SizedBox.shrink();
+        },
+      ),
     );
   }
 
@@ -340,13 +331,17 @@ class _ContentListScreenState extends ConsumerState<ContentListScreen> {
       },
       child: widget.selectedTask != null
           ? (_showQnAPanel
-              ? _buildQnAPanel(l10n)
+              ? _buildQnAPanel(allTasks, l10n)
               : _buildTaskDetailPane(allTasks, l10n))
           : const SizedBox.shrink(key: ValueKey('empty')),
     );
   }
 
-  Widget _buildQnAPanel(AppLocalizations l10n) {
+  Widget _buildQnAPanel(List<DownloadTask> allTasks, AppLocalizations l10n) {
+    final freshTask = allTasks.firstWhere(
+      (t) => t.id == widget.selectedTask!.id,
+      orElse: () => widget.selectedTask!,
+    );
     return Container(
       key: const ValueKey('qna_panel'),
       width: MediaQuery.of(context).size.width * 0.35 < 600
@@ -390,7 +385,7 @@ class _ContentListScreenState extends ConsumerState<ContentListScreen> {
           Expanded(
             child: VideoQnAView(
               startWithChat: _startQnAWithChat,
-              task: widget.selectedTask!,
+              task: freshTask,
             ),
           ),
         ],

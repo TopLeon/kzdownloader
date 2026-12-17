@@ -5,6 +5,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:kzdownloader/models/download_task.dart';
 import 'package:kzdownloader/core/download/providers/download_provider.dart';
+import 'package:kzdownloader/core/utils/utils.dart';
 import 'package:not_static_icons/not_static_icons.dart';
 import 'package:ultimate_flutter_icons/ficon.dart';
 import 'package:ultimate_flutter_icons/icons/ri.dart';
@@ -37,12 +38,26 @@ class MusicTableRow extends ConsumerStatefulWidget {
 class _MusicTableRowState extends ConsumerState<MusicTableRow> {
   bool _isHovered = false;
   final _controller = AnimatedIconController();
+  late String _cachedDuration;
 
-  String _formatDuration() {
+  @override
+  void initState() {
+    super.initState();
+    _cachedDuration = _parseDuration(widget.task.stepDetailsJson);
+  }
+
+  @override
+  void didUpdateWidget(covariant MusicTableRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.task.stepDetailsJson != widget.task.stepDetailsJson) {
+      _cachedDuration = _parseDuration(widget.task.stepDetailsJson);
+    }
+  }
+
+  static String _parseDuration(String? stepDetailsJson) {
     try {
-      if (widget.task.stepDetailsJson != null &&
-          widget.task.stepDetailsJson!.isNotEmpty) {
-        final details = jsonDecode(widget.task.stepDetailsJson!);
+      if (stepDetailsJson != null && stepDetailsJson.isNotEmpty) {
+        final details = jsonDecode(stepDetailsJson);
 
         if (details is Map && details.containsKey('Metadata Retrieval')) {
           final metadataStr = details['Metadata Retrieval'] as String?;
@@ -78,13 +93,16 @@ class _MusicTableRowState extends ConsumerState<MusicTableRow> {
   Widget build(BuildContext context) {
     final isPlayingRow = widget.isPlaying;
 
-    // Watch live progress for immediate UI updates
-    final liveProgressMap = ref.watch(activeDownloadProgressProvider);
-    final live = liveProgressMap[widget.task.id];
+    // Watch only this track's live progress entry
+    final live = ref.watch(
+      activeDownloadProgressProvider.select((m) => m[widget.task.id]),
+    );
 
     // Consider downloading active if status is 'downloading' OR if there's live progress data
     final isDownloading =
         widget.task.downloadStatus == WorkStatus.running || live != null;
+    final effectiveProgress =
+        (live?['progress'] as num?)?.toDouble() ?? widget.task.progress;
     final isCompleted = widget.task.downloadStatus.isSuccess;
     final canPlay = isCompleted && widget.task.filePath != null;
 
@@ -101,8 +119,9 @@ class _MusicTableRowState extends ConsumerState<MusicTableRow> {
           onTap: canPlay
               ? () {
                   widget.onTap();
-                  Future.delayed(const Duration(milliseconds: 200),
-                      () => _controller.animate());
+                  Future.delayed(const Duration(milliseconds: 200), () {
+                    if (mounted) _controller.animate();
+                  });
                 }
               : null,
           child: Opacity(
@@ -145,8 +164,8 @@ class _MusicTableRowState extends ConsumerState<MusicTableRow> {
                               width: 20,
                               height: 20,
                               child: CircularProgressIndicator(
-                                value: widget.task.progress > 0
-                                    ? widget.task.progress
+                                value: effectiveProgress > 0
+                                    ? effectiveProgress.clamp(0.0, 1.0)
                                     : null,
                                 strokeWidth: 2,
                                 color: widget.colorScheme.primary,
@@ -246,9 +265,7 @@ class _MusicTableRowState extends ConsumerState<MusicTableRow> {
                                       letterSpacing: 0.1),
                                 ),
                                 Text(
-                                  widget.task.url
-                                      .split('/')[2]
-                                      .replaceAll("www.", ""),
+                                  UrlUtils.extractDisplayHost(widget.task.url),
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: GoogleFonts.montserrat(
@@ -296,7 +313,7 @@ class _MusicTableRowState extends ConsumerState<MusicTableRow> {
                   SizedBox(
                     width: 80,
                     child: Text(
-                      _formatDuration(),
+                      _cachedDuration,
                       textAlign: TextAlign.right,
                       style: TextStyle(
                         fontSize: 13,
@@ -320,7 +337,7 @@ class _MusicTableRowState extends ConsumerState<MusicTableRow> {
                                 borderRadius: BorderRadius.circular(4),
                               ),
                               child: Text(
-                                '${(widget.task.progress * 100).toInt()}%',
+                                '${(effectiveProgress * 100).clamp(0, 100).toInt()}%',
                                 style: TextStyle(
                                   fontSize: 12,
                                   fontWeight: FontWeight.bold,

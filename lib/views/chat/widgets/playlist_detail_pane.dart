@@ -331,9 +331,10 @@ class _PlaylistOverview extends ConsumerWidget {
                       ],
                     ),
                     const SizedBox(width: 12),
-                    if (playlist.playlistCompletedVideos != null &&
-                        playlist.playlistCompletedVideos ==
-                            playlist.playlistTotalVideos)
+                    if (updatedPlaylist.playlistTotalVideos != null &&
+                        updatedPlaylist.playlistTotalVideos! > 0 &&
+                        updatedPlaylist.playlistCompletedVideos ==
+                            updatedPlaylist.playlistTotalVideos)
                       Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
@@ -408,17 +409,16 @@ class _PlaylistOverview extends ConsumerWidget {
                     padding: const EdgeInsets.symmetric(vertical: 16),
                     child: Column(
                       children: [
-                        for (var video in childVideos) ...[
+                        for (int i = 0; i < childVideos.length; i++)
                           _PlaylistVideoItem(
-                            video: video,
-                            index: childVideos.indexOf(video) + 1,
+                            video: childVideos[i],
+                            index: i + 1,
                             onTap: () {
                               ref
                                   .read(selectedPlaylistVideoProvider.notifier)
-                                  .select(video);
+                                  .select(childVideos[i]);
                             },
                           ),
-                        ]
                       ],
                     ),
                   ),
@@ -450,9 +450,10 @@ class _PlaylistVideoItemState extends ConsumerState<_PlaylistVideoItem> {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
 
-    // Watch live progress for immediate UI updates
-    final liveProgressMap = ref.watch(activeDownloadProgressProvider);
-    final live = liveProgressMap[widget.video.id];
+    // Watch only this video's live progress entry
+    final live = ref.watch(
+      activeDownloadProgressProvider.select((m) => m[widget.video.id]),
+    );
 
     // Consider downloading active if status is 'downloading' OR if there's live progress data
     final isDownloading =
@@ -659,8 +660,9 @@ class _M3U8DetailView extends ConsumerWidget {
     );
 
     final variantMeta = _parseVariantMeta(updatedPlaylist.stepDetailsJson);
-    final liveProgressMap = ref.watch(activeDownloadProgressProvider);
-    final live = liveProgressMap[updatedPlaylist.id];
+    final live = ref.watch(
+      activeDownloadProgressProvider.select((m) => m[updatedPlaylist.id]),
+    );
     final isDownloading =
         updatedPlaylist.downloadStatus == WorkStatus.running || live != null;
     final effectiveProgress =

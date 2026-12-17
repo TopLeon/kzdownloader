@@ -55,19 +55,14 @@ class _AddMusicToPlaylistDialogState
             Expanded(
               child: allTasksAsync.when(
                 data: (tasks) {
-                  // Filter for music only and not already in playlist (optional, user might want dupes?)
-                  // Usually playlists don't really block dupes, but let's filter out ones already in playlist if we want to be strict?
-                  // User request: "add music directly". Typically add from library.
+                  final currentIds =
+                      widget.currentTasks.map((e) => e.id).toSet();
+                  final lowerQuery = _searchQuery.toLowerCase();
                   final musicTasks = tasks.where((t) {
                     final isMusic = t.category == TaskCategory.music;
-                    final queryMatch = t.title
-                            ?.toLowerCase()
-                            .contains(_searchQuery.toLowerCase()) ??
-                        false;
-                    // Filter out tasks already in playlist?
-                    final alreadyIn = widget.currentTasks
-                        .any((existing) => existing.id == t.id);
-                    return isMusic && queryMatch && !alreadyIn;
+                    final queryMatch = lowerQuery.isEmpty ||
+                        (t.title?.toLowerCase().contains(lowerQuery) ?? false);
+                    return isMusic && queryMatch && !currentIds.contains(t.id);
                   }).toList();
 
                   if (musicTasks.isEmpty) {
@@ -131,14 +126,17 @@ class _AddMusicToPlaylistDialogState
                 FilledButton(
                   onPressed: _selectedTaskIds.isEmpty
                       ? null
-                      : () {
-                          ref.read(downloadListProvider.future).then((tasks) {
-                            final selected = tasks
-                                .where((t) => _selectedTaskIds.contains(t.id))
-                                .toList();
-                            widget.onAdd(selected);
-                            Navigator.pop(context);
-                          });
+                      : () async {
+                          final navigator = Navigator.of(context);
+                          final tasks =
+                              await ref.read(downloadListProvider.future);
+                          final selected = tasks
+                              .where((t) => _selectedTaskIds.contains(t.id))
+                              .toList();
+                          widget.onAdd(selected);
+                          if (mounted) {
+                            navigator.pop();
+                          }
                         },
                   child: Text(l10n.btnAddCount(_selectedTaskIds.length)),
                 ),

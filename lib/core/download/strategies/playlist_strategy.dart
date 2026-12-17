@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:kzdownloader/core/download/logic/yt_dlp_service.dart';
@@ -84,47 +85,52 @@ class PlaylistStrategy extends DownloadStrategy {
         videosToDownload = videos;
       }
 
-      // Process videos
+      // Process videos using a continuous worker pool (no idle slots waiting for slow batch items)
       int completed = 0;
-      final settings2 = SettingsService();
-      final settingsConcurrency = await settings2.getMaxConcurrentDownloads();
+      int failed = 0;
+      final settingsConcurrency = await settings.getMaxConcurrentDownloads();
       final concurrency =
           (overrideParallelDownloads ?? settingsConcurrency).clamp(1, 8);
 
+      // Fetch shared settings/paths once instead of per-video
+      final globalLimit = await settings.getGlobalSpeedLimitBps();
+      final childSpeedLimit = speedLimitBpsOverride ?? globalLimit;
+      final appTempDir = await getTemporaryDirectory();
+      final resolvedFormat = _resolveFormat(format, isAudio: isAudio);
+      final resolvedQuality = _resolveQuality(quality);
+
       // Update total so progress bar reflects the actual download count
-      task.playlistTotalVideos = videosToDownload.length;
-      await db.saveTask(task);
+      await db.updateTask(taskId, (t) {
+        t.playlistTotalVideos = videosToDownload.length;
+      });
 
-      final existingChildren = (await db.getAllTasks())
-          .where((t) => t.playlistParentId == taskId)
-          .toList();
+      final existingChildren = await db.getTasksByPlaylistParent(taskId);
+      final existingByUrl = <String, DownloadTask>{
+        for (final c in existingChildren) c.url: c,
+      };
 
-      for (int i = 0;
-          i < videosToDownload.length && !_isCancelled;
-          i += concurrency) {
-        final end = (i + concurrency).clamp(0, videosToDownload.length);
-        final batch = videosToDownload.sublist(i, end);
+      int nextVideoIndex = 0;
 
-        final futures = batch.map((video) async {
-          if (_isCancelled) return;
+      Future<void> runWorker() async {
+        while (!_isCancelled) {
+          final currentIdx = nextVideoIndex++;
+          if (currentIdx >= videosToDownload.length) return;
 
+          final video = videosToDownload[currentIdx];
           final videoUrl =
               video['url'] as String? ?? video['webpage_url'] as String?;
-          if (videoUrl == null) return;
+          if (videoUrl == null) continue;
 
-          DownloadTask? childTask;
-          try {
-            childTask = existingChildren.firstWhere((t) => t.url == videoUrl);
-          } catch (_) {}
+          DownloadTask? childTask = existingByUrl[videoUrl];
 
           if (childTask != null &&
               childTask.downloadStatus == WorkStatus.completed) {
             completed++;
-            return; // Skip already completed
+            await _persistContainerProgress(completed, videosToDownload.length);
+            continue; // Skip already completed
           }
 
           if (childTask == null) {
-            // Resolve thumbnail from multiple possible keys
             String? childThumbnail = video['thumbnail'] as String?;
             if (childThumbnail == null && video['thumbnails'] is List) {
               final thumbs = video['thumbnails'] as List;
@@ -145,31 +151,21 @@ class PlaylistStrategy extends DownloadStrategy {
 
           childTask.downloadStatus = WorkStatus.running;
           await db.saveTask(childTask);
+          final childId = childTask.id;
+          final childTitle = childTask.title;
 
           try {
-            final childId = childTask.id;
             final childFilename =
-                FileUtils.sanitizeFilename(childTask.title ?? "Video");
-
-            final format0 = _resolveFormat(format, isAudio: isAudio);
-            final quality0 = _resolveQuality(quality);
-            final appTempDir = await getTemporaryDirectory();
-
-            // Resolve speed limit for this child
-            final settings3 = SettingsService();
-            final globalLimit = await settings3.getGlobalSpeedLimitBps();
-            final childSpeedLimit = speedLimitBpsOverride ?? globalLimit;
-
-            // Compute expected file path for this child
-            final ext = format0.name; // mp4, mkv, mp3, m4a, ogg
+                FileUtils.sanitizeFilename(childTitle ?? "Video");
+            final ext = resolvedFormat.name;
             final expectedChildPath =
                 '$playlistDir${Platform.pathSeparator}$childFilename.$ext';
 
             final process = await _service.startDownload(
               videoUrl,
               playlistDir,
-              format: format0,
-              quality: quality0,
+              format: resolvedFormat,
+              quality: resolvedQuality,
               tempPath: appTempDir.path,
               customFilename: childFilename,
               limitRateBps: childSpeedLimit,
@@ -177,106 +173,125 @@ class PlaylistStrategy extends DownloadStrategy {
 
             _activeProcesses.add(process);
 
-            process.stdout
-                .transform(const SystemEncoding().decoder)
+            final stdoutSub = process.stdout
+                .transform(const Utf8Decoder(allowMalformed: true))
+                .transform(const LineSplitter())
                 .listen((line) {
-              for (var l in line.split('\n')) {
-                l = l.trim();
-                if (l.isEmpty) continue;
-                final progress = _service.parseProgress(l);
-                if (progress != null) {
-                  final childProgress = (progress['progress'] ?? 0.0) / 100.0;
+              final l = line.trim();
+              if (l.isEmpty) return;
+              final progress = _service.parseProgress(l);
+              if (progress != null) {
+                final childProgress = (progress['progress'] ?? 0.0) / 100.0;
 
-                  _activeChildrenProgress[childId] = childProgress;
-                  double runningSum = 0.0;
-                  for (final val in _activeChildrenProgress.values) {
-                    runningSum += val;
-                  }
-
-                  // Update parent container with overall progress
-                  updateProgress({
-                    'progress':
-                        (completed + runningSum) / videosToDownload.length,
-                    'downloadSpeed': progress['speed'],
-                    'childTitle': childTask?.title,
-                    'childProgress': childProgress,
-                  });
-
-                  // Update individual child task so its UI row updates
-                  try {
-                    final notifier =
-                        ref.read(activeDownloadProgressProvider.notifier);
-                    notifier.update(childId, {
-                      'progress': childProgress,
-                      'downloadSpeed': progress['speed'],
-                      'eta': progress['eta'],
-                      'totalSize': progress['totalSize'],
-                    });
-                  } catch (_) {}
+                _activeChildrenProgress[childId] = childProgress;
+                double runningSum = 0.0;
+                for (final val in _activeChildrenProgress.values) {
+                  runningSum += val;
                 }
+
+                // Update parent container with overall progress
+                updateProgress({
+                  'progress':
+                      ((completed + runningSum) / videosToDownload.length)
+                          .clamp(0.0, 1.0),
+                  'downloadSpeed': progress['speed'],
+                  'childTitle': childTitle,
+                  'childProgress': childProgress,
+                });
+
+                // Update individual child task so its UI row updates
+                try {
+                  final notifier =
+                      ref.read(activeDownloadProgressProvider.notifier);
+                  notifier.update(childId, {
+                    'progress': childProgress,
+                    'downloadSpeed': progress['speed'],
+                    'eta': progress['eta'],
+                    'totalSize': progress['totalSize'],
+                  });
+                } catch (_) {}
+              }
+            });
+
+            // Always drain stderr so OS pipe buffers never deadlock the child process
+            final stderrSub = process.stderr
+                .transform(const Utf8Decoder(allowMalformed: true))
+                .transform(const LineSplitter())
+                .listen((line) {
+              if (!_isCancelled && line.isNotEmpty) {
+                debugPrint('yt-dlp playlist child stderr: $line');
               }
             });
 
             final exitCode = await process.exitCode;
+            await stdoutSub.cancel();
+            await stderrSub.cancel();
             _activeProcesses.remove(process);
             _activeChildrenProgress.remove(childId);
 
             if (_isCancelled) return;
 
-            // Remove child live progress entry
             try {
               ref.read(activeDownloadProgressProvider.notifier).remove(childId);
             } catch (_) {}
 
-            final child = await db.getTask(childId);
-            if (child != null) {
+            String? finalFilePath;
+            if (exitCode == 0) {
+              if (await File(expectedChildPath).exists()) {
+                finalFilePath = expectedChildPath;
+              } else {
+                finalFilePath =
+                    await _findChildFile(playlistDir, childFilename) ??
+                        expectedChildPath;
+              }
+            }
+
+            await db.updateTask(childId, (child) {
               child.downloadStatus =
                   exitCode == 0 ? WorkStatus.completed : WorkStatus.failed;
               child.progress = exitCode == 0 ? 1.0 : 0.0;
-
               if (exitCode == 0) {
-                // Set filePath and dirPath for the child
                 child.dirPath = playlistDir;
-                if (await File(expectedChildPath).exists()) {
-                  child.filePath = expectedChildPath;
-                } else {
-                  // Scan for the actual file if extension differs
-                  child.filePath =
-                      await _findChildFile(playlistDir, childFilename) ??
-                          expectedChildPath;
-                }
+                child.filePath = finalFilePath;
               }
+            });
 
-              await db.saveTask(child);
+            if (exitCode == 0) {
+              completed++;
+            } else {
+              failed++;
             }
-
-            if (exitCode == 0) completed++;
+            await _persistContainerProgress(completed, videosToDownload.length);
           } catch (e) {
+            failed++;
+            _activeChildrenProgress.remove(childId);
+            try {
+              ref.read(activeDownloadProgressProvider.notifier).remove(childId);
+            } catch (_) {}
+            if (!_isCancelled) {
+              await db.updateTask(childId, (child) {
+                child.downloadStatus = WorkStatus.failed;
+                child.errorMessage = e.toString();
+              });
+            }
             debugPrint('Playlist child download failed: $e');
           }
-        });
-
-        await Future.wait(futures);
-
-        // Update container progress
-        final container = await db.getTask(taskId);
-        if (container != null) {
-          container.playlistCompletedVideos = completed;
-          container.progress = videosToDownload.isNotEmpty
-              ? completed / videosToDownload.length
-              : 0.0;
-          await db.saveTask(container);
         }
       }
 
+      final workerCount = concurrency.clamp(1, videosToDownload.isEmpty ? 1 : videosToDownload.length);
+      await Future.wait(List.generate(workerCount, (_) => runWorker()));
+
       if (!_isCancelled) {
-        final container = await db.getTask(taskId);
-        if (container != null) {
+        if (completed == 0 && failed > 0) {
+          throw Exception('All $failed playlist items failed to download');
+        }
+        await db.updateTask(taskId, (container) {
           container.downloadStatus = WorkStatus.completed;
+          container.playlistCompletedVideos = completed;
           container.progress = 1.0;
           container.completedAt = DateTime.now();
-          await db.saveTask(container);
-        }
+        });
         removeProgress();
       }
     } catch (e) {
@@ -284,6 +299,13 @@ class PlaylistStrategy extends DownloadStrategy {
       await handleError(e);
       rethrow;
     }
+  }
+
+  Future<void> _persistContainerProgress(int completed, int total) async {
+    await db.updateTask(taskId, (container) {
+      container.playlistCompletedVideos = completed;
+      container.progress = total > 0 ? completed / total : 0.0;
+    });
   }
 
   // Scan directory for a file matching the base name (in case yt-dlp chose a different extension)
@@ -362,27 +384,30 @@ class PlaylistStrategy extends DownloadStrategy {
   @override
   Future<void> pause() async {
     _isCancelled = true;
-    for (var p in _activeProcesses) {
+    for (var p in List<Process>.of(_activeProcesses)) {
       _killProcess(p);
     }
     _activeProcesses.clear();
+    _activeChildrenProgress.clear();
 
-    final task = await db.getTask(taskId);
-    if (task != null) {
+    await db.updateTask(taskId, (task) {
       task.downloadStatus = WorkStatus.paused;
-      await db.saveTask(task);
+    });
 
-      final children =
-          (await db.getAllTasks()).where((t) => t.playlistParentId == taskId);
-      for (var child in children) {
-        if (!child.downloadStatus.isFinished) {
-          child.downloadStatus = WorkStatus.paused;
-          await db.saveTask(child);
-          try {
-            ref.read(activeDownloadProgressProvider.notifier).remove(child.id);
-          } catch (_) {}
-        }
+    final children = await db.getTasksByPlaylistParent(taskId);
+    final unfinishedIds = <int>[];
+    for (var child in children) {
+      if (!child.downloadStatus.isFinished) {
+        unfinishedIds.add(child.id);
+        try {
+          ref.read(activeDownloadProgressProvider.notifier).remove(child.id);
+        } catch (_) {}
       }
+    }
+    if (unfinishedIds.isNotEmpty) {
+      await db.updateTasksBatch(unfinishedIds, (child) {
+        child.downloadStatus = WorkStatus.paused;
+      });
     }
     removeProgress();
   }
@@ -390,10 +415,11 @@ class PlaylistStrategy extends DownloadStrategy {
   @override
   Future<void> cancel() async {
     _isCancelled = true;
-    for (var p in _activeProcesses) {
+    for (var p in List<Process>.of(_activeProcesses)) {
       _killProcess(p);
     }
     _activeProcesses.clear();
+    _activeChildrenProgress.clear();
     removeProgress();
   }
 }

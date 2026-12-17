@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 import 'package:dio/dio.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
@@ -128,31 +129,62 @@ class BinaryManager {
           'https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip';
     }
 
-    await _dio.download(
-      url,
-      archivePath,
-      onReceiveProgress: (received, total) {
-        if (total != -1 && onProgress != null) onProgress(received / total);
-      },
-    );
+    try {
+      await _dio.download(
+        url,
+        archivePath,
+        onReceiveProgress: (received, total) {
+          if (total != -1 && onProgress != null) onProgress(received / total);
+        },
+      );
 
+      // Extract zip in a background isolate so large archives never freeze the UI
+      await Isolate.run(() => _extractZipAll(archivePath, binDir));
+    } finally {
+      try {
+        final f = File(archivePath);
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
+    }
+
+    if (!Platform.isWindows) {
+      await _setExecutablePermission(await getDenoPath());
+    }
+  }
+
+  static void _extractZipAll(String archivePath, String targetDir) {
     final bytes = File(archivePath).readAsBytesSync();
     final archive = ZipDecoder().decodeBytes(bytes);
+    final normalizedRoot = p.normalize(targetDir);
 
     for (final file in archive) {
-      final filename = file.name;
       if (file.isFile) {
+        final destPath = p.normalize(p.join(normalizedRoot, file.name));
+        // Prevent zip-slip path traversal
+        if (!p.isWithin(normalizedRoot, destPath)) continue;
         final data = file.content as List<int>;
-        File(p.join(binDir, filename))
+        File(destPath)
           ..createSync(recursive: true)
           ..writeAsBytesSync(data);
       }
     }
+  }
 
-    File(archivePath).deleteSync();
+  static void _extractFfmpegFromZip(String archivePath, String ffmpegPath) {
+    final bytes = File(archivePath).readAsBytesSync();
+    final archive = ZipDecoder().decodeBytes(bytes);
 
-    if (!Platform.isWindows) {
-      await _setExecutablePermission(await getDenoPath());
+    for (final file in archive) {
+      if (file.isFile) {
+        final filename = file.name;
+        if (filename.endsWith('ffmpeg.exe') || filename.endsWith('ffmpeg')) {
+          final data = file.content as List<int>;
+          File(ffmpegPath)
+            ..createSync(recursive: true)
+            ..writeAsBytesSync(data);
+          break;
+        }
+      }
     }
   }
 
@@ -176,57 +208,57 @@ class BinaryManager {
     }
 
     final archivePath = p.join(binDir, archiveName);
-    await _dio.download(
-      url,
-      archivePath,
-      onReceiveProgress: (received, total) {
-        if (total != -1 && onProgress != null) onProgress(received / total);
-      },
-    );
+    try {
+      await _dio.download(
+        url,
+        archivePath,
+        onReceiveProgress: (received, total) {
+          if (total != -1 && onProgress != null) onProgress(received / total);
+        },
+      );
 
-    if (Platform.isLinux) {
-      await Process.run('tar', ['-xf', archivePath, '-C', binDir]);
-      final extractedDir = Directory(p.join(binDir, 'ffmpeg-master-latest-linux64-gpl'));
-      final extractedFfmpeg = File(p.join(extractedDir.path, 'bin', 'ffmpeg'));
-      if (await extractedFfmpeg.exists()) {
-        final ffmpegPath = await getFfmpegPath();
-        await extractedFfmpeg.copy(ffmpegPath);
+      if (Platform.isLinux) {
+        await Process.run('tar', ['-xf', archivePath, '-C', binDir]);
+        final extractedDir =
+            Directory(p.join(binDir, 'ffmpeg-master-latest-linux64-gpl'));
+        final extractedFfmpeg =
+            File(p.join(extractedDir.path, 'bin', 'ffmpeg'));
+        if (await extractedFfmpeg.exists()) {
+          final ffmpegPath = await getFfmpegPath();
+          await extractedFfmpeg.copy(ffmpegPath);
+          await _setExecutablePermission(ffmpegPath);
+        }
+        try {
+          if (await extractedDir.exists()) {
+            await extractedDir.delete(recursive: true);
+          }
+        } catch (_) {}
+        return;
+      }
+
+      final ffmpegPath = await getFfmpegPath();
+      // Extract zip in a background isolate so large archives never freeze the UI
+      await Isolate.run(() => _extractFfmpegFromZip(archivePath, ffmpegPath));
+      if (!Platform.isWindows && await File(ffmpegPath).exists()) {
         await _setExecutablePermission(ffmpegPath);
       }
+    } finally {
       try {
-        if (await extractedDir.exists()) await extractedDir.delete(recursive: true);
-        File(archivePath).deleteSync();
+        final f = File(archivePath);
+        if (await f.exists()) await f.delete();
       } catch (_) {}
-      return;
     }
-
-    final bytes = File(archivePath).readAsBytesSync();
-    final archive = ZipDecoder().decodeBytes(bytes);
-
-    for (final file in archive) {
-      if (file.isFile) {
-        final filename = file.name;
-        if (filename.endsWith('ffmpeg.exe') || filename.endsWith('ffmpeg')) {
-          final data = file.content as List<int>;
-          final ffmpegPath = await getFfmpegPath();
-          File(ffmpegPath)
-            ..createSync(recursive: true)
-            ..writeAsBytesSync(data);
-          if (!Platform.isWindows) await _setExecutablePermission(ffmpegPath);
-          break;
-        }
-      }
-    }
-    try {
-      File(archivePath).deleteSync();
-    } catch (_) {}
   }
 
   Future<void> _setExecutablePermission(String path) async {
     await Process.run('chmod', ['+x', path]);
-    try {
-      await Process.run('xattr', ['-d', 'com.apple.quarantine', path]);
-    } catch (e) {}
+    if (Platform.isMacOS) {
+      try {
+        await Process.run('xattr', ['-d', 'com.apple.quarantine', path]);
+      } catch (_) {
+        // Quarantine attribute may not exist on all files; safe to ignore.
+      }
+    }
   }
 
   // Checks if the model is downloaded and downloads it if missing.

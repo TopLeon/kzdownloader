@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -96,6 +97,7 @@ class _ChatInputAreaState extends ConsumerState<ChatInputArea> {
   int? _advancedSpeedLimitKbps;
   bool _isFocused = false;
   FocusNode? _ownFocusNode;
+  Timer? _prefetchDebounce;
 
   FocusNode get _activeFocusNode =>
       widget.focusNode ?? (_ownFocusNode ??= FocusNode());
@@ -110,6 +112,7 @@ class _ChatInputAreaState extends ConsumerState<ChatInputArea> {
 
   @override
   void dispose() {
+    _prefetchDebounce?.cancel();
     widget.controller.removeListener(_onTextChanged);
     _activeFocusNode.removeListener(_handleFocusChange);
     _ownFocusNode?.dispose();
@@ -118,6 +121,16 @@ class _ChatInputAreaState extends ConsumerState<ChatInputArea> {
 
   void _handleFocusChange() {
     if (mounted) setState(() => _isFocused = _activeFocusNode.hasFocus);
+  }
+
+  bool _isValidFetchableUrl(String text) {
+    final trimmed = text.trim();
+    if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
+      return false;
+    }
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasAuthority || uri.host.isEmpty) return false;
+    return uri.host.contains('.') || uri.host == 'localhost';
   }
 
   void _onTextChanged() {
@@ -131,42 +144,50 @@ class _ChatInputAreaState extends ConsumerState<ChatInputArea> {
       });
     }
 
-    final isUrl = text.startsWith('http://') || text.startsWith('https://');
+    _prefetchDebounce?.cancel();
 
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+    final isUrl = _isValidFetchableUrl(text);
 
-      if (_lastPrefetchedUrl == text && isUrl) {
-        ref
-            .read(prefetchStatusProvider.notifier)
-            .setStatus(PrefetchStatus.ready);
-        return;
-      }
-
-      if (isUrl) {
-        _lastPrefetchedUrl = text;
-      } else if (text.isEmpty) {
-        _lastPrefetchedUrl = '';
-      }
-
-      if (isUrl) {
-        ref
-            .read(prefetchStatusProvider.notifier)
-            .setStatus(PrefetchStatus.loading);
-        widget.onPrefetchStateChanged?.call(true);
-
-        if (UrlUtils.isM3U8Playlist(text)) {
-          ref.read(downloadListProvider.notifier).prefetchM3U8Metadata(text);
-        } else if (!isVideo || UrlUtils.detectProvider(text) != 'yt-dlp') {
-          ref.read(downloadListProvider.notifier).prefetchMetadata(text);
-        } else {
-          ref.read(downloadListProvider.notifier).prefetchVideoMetadata(text);
-        }
-      } else if (text.isEmpty) {
+    if (text.isEmpty) {
+      _lastPrefetchedUrl = '';
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
         widget.onPrefetchStateChanged?.call(false);
         ref
             .read(prefetchStatusProvider.notifier)
             .setStatus(PrefetchStatus.idle);
+      });
+      return;
+    }
+
+    if (!isUrl) return;
+
+    if (_lastPrefetchedUrl == text) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ref
+            .read(prefetchStatusProvider.notifier)
+            .setStatus(PrefetchStatus.ready);
+      });
+      return;
+    }
+
+    // Debounce manual typing so we don't fire a network/yt-dlp request per keystroke
+    _prefetchDebounce = Timer(const Duration(milliseconds: 350), () {
+      if (!mounted || widget.controller.text != text) return;
+      _lastPrefetchedUrl = text;
+
+      ref
+          .read(prefetchStatusProvider.notifier)
+          .setStatus(PrefetchStatus.loading);
+      widget.onPrefetchStateChanged?.call(true);
+
+      if (UrlUtils.isM3U8Playlist(text)) {
+        ref.read(downloadListProvider.notifier).prefetchM3U8Metadata(text);
+      } else if (!isVideo || UrlUtils.detectProvider(text) != 'yt-dlp') {
+        ref.read(downloadListProvider.notifier).prefetchMetadata(text);
+      } else {
+        ref.read(downloadListProvider.notifier).prefetchVideoMetadata(text);
       }
     });
   }
@@ -222,9 +243,10 @@ class _ChatInputAreaState extends ConsumerState<ChatInputArea> {
         (isGeneric && widget.controller.text.isNotEmpty);
 
     final prefetchStatus = ref.watch(prefetchStatusProvider);
-    final prefetchedMap = ref.watch(prefetchedMetadataProvider);
     final currentUrl = widget.controller.text;
-    final prefetchedData = prefetchedMap[currentUrl];
+    final prefetchedData = ref.watch(
+      prefetchedMetadataProvider.select((m) => m[currentUrl]),
+    );
 
     final shouldShowSend =
         prefetchStatus == PrefetchStatus.ready && currentUrl.isNotEmpty;
@@ -324,7 +346,7 @@ class _ChatInputAreaState extends ConsumerState<ChatInputArea> {
                 opacity: animation,
                 child: SizeTransition(
                   sizeFactor: animation,
-                  axisAlignment: -1,
+                  alignment: Alignment.topCenter,
                   child: child,
                 ),
               );
@@ -403,7 +425,7 @@ class _ChatInputAreaState extends ConsumerState<ChatInputArea> {
                 opacity: animation,
                 child: SizeTransition(
                   sizeFactor: animation,
-                  axisAlignment: -1,
+                  alignment: Alignment.topCenter,
                   child: child,
                 ),
               );

@@ -74,6 +74,7 @@ class VideoChatNotifier extends _$VideoChatNotifier {
 
   Future<void> _loadInitialVideo() async {
     try {
+      await ref.read(dbInitProvider.future);
       final tasks = await _dbService.getAllTasks();
       if (tasks.isEmpty) return;
 
@@ -97,6 +98,10 @@ class VideoChatNotifier extends _$VideoChatNotifier {
       state = state.copyWith(currentVideo: video);
       return;
     }
+
+    // Cancel any in-flight stream for the previous video so responses never bleed across videos
+    _currentSubscription?.cancel();
+    _currentSubscription = null;
 
     final history = <ChatMessage>[];
     if (video.qaHistory != null) {
@@ -169,6 +174,9 @@ class VideoChatNotifier extends _$VideoChatNotifier {
       {required bool useHistory}) async {
     if (state.currentVideo == null || userText.trim().isEmpty) return;
 
+    final targetVideo = state.currentVideo!;
+    final targetVideoId = targetVideo.id;
+
     final userMsg = ChatMessage(
       text: userText,
       isUser: true,
@@ -190,9 +198,12 @@ class VideoChatNotifier extends _$VideoChatNotifier {
       final lang =
           await ref.read(settingsServiceProvider).getLanguage() ?? 'it';
 
+      if (state.currentVideo?.id != targetVideoId) return;
+
       String systemContent = state.cachedSystemPrompt ?? "";
       if (systemContent.isEmpty) {
-        systemContent = await _buildSystemPrompt(state.currentVideo!);
+        systemContent = await _buildSystemPrompt(targetVideo);
+        if (state.currentVideo?.id != targetVideoId) return;
         state = state.copyWith(cachedSystemPrompt: systemContent);
       }
 
@@ -234,31 +245,44 @@ RESPONSE:
 
       llmMessages.add(LlmMsg(role: 'user', content: forcedPrompt));
 
-      String fullResponse = "";
+      final responseBuffer = StringBuffer();
+      DateTime lastUiUpdate = DateTime.fromMillisecondsSinceEpoch(0);
       final stream = await _llmService.streamChat(llmMessages, maxTokens: 2048);
+
+      if (state.currentVideo?.id != targetVideoId) return;
 
       await _currentSubscription?.cancel();
 
       _currentSubscription = stream.listen(
         (chunk) {
-          fullResponse += chunk;
-          _updateLastMessage(fullResponse);
+          if (state.currentVideo?.id != targetVideoId) return;
+          responseBuffer.write(chunk);
+          final now = DateTime.now();
+          if (now.difference(lastUiUpdate).inMilliseconds >= 50) {
+            lastUiUpdate = now;
+            _updateLastMessage(responseBuffer.toString());
+          }
         },
         onDone: () async {
           _currentSubscription = null;
+          if (state.currentVideo?.id != targetVideoId) return;
+          final fullResponse = responseBuffer.toString();
+          _updateLastMessage(fullResponse);
           state = state.copyWith(isLoading: false);
-          if (state.currentVideo != null && fullResponse.isNotEmpty) {
-            await _saveChatToDb(
-                state.currentVideo!, userText, fullResponse.trim());
+          if (fullResponse.isNotEmpty) {
+            await _saveChatToDb(targetVideoId, userText, fullResponse.trim());
           }
         },
         onError: (e) {
           debugPrint("Chat Error: $e");
+          _currentSubscription = null;
+          if (state.currentVideo?.id != targetVideoId) return;
           state = state.copyWith(isLoading: false);
           _updateLastMessage("⚠️ Error: $e");
         },
       );
     } catch (e) {
+      if (state.currentVideo?.id != targetVideoId) return;
       state = state.copyWith(isLoading: false);
       _updateLastMessage("❌ Request error: $e");
     }
@@ -276,19 +300,22 @@ RESPONSE:
   }
 
   Future<void> _saveChatToDb(
-      DownloadTask task, String question, String answer) async {
+      int taskId, String question, String answer) async {
     final newQA = QAItem()
       ..question = question
       ..answer = answer
       ..timestamp = DateTime.now();
 
-    final updatedHistory = List<QAItem>.from(task.qaHistory ?? []);
-    updatedHistory.add(newQA);
+    await _dbService.updateTask(taskId, (t) {
+      final updatedHistory = List<QAItem>.from(t.qaHistory ?? []);
+      updatedHistory.add(newQA);
+      t.qaHistory = updatedHistory;
+    });
 
-    task.qaHistory = updatedHistory;
-    await _dbService.saveTask(task);
-
-    state = state.copyWith(currentVideo: task);
+    final fresh = await _dbService.getTask(taskId);
+    if (fresh != null && state.currentVideo?.id == taskId) {
+      state = state.copyWith(currentVideo: fresh);
+    }
   }
 
   Future<String> _buildSystemPrompt(DownloadTask video) async {
@@ -333,13 +360,18 @@ ${video.channelName ?? "N/A"}
       final langCode = (lang == 'it') ? 'it' : 'en';
 
       final yt = YtDlpService();
-      final t = await yt.fetchVideoSubtitles(video.url, langCode: langCode);
-      video.cachedTranscript = t;
-      await _dbService.saveTask(video);
+      final transcript =
+          await yt.fetchVideoSubtitles(video.url, langCode: langCode);
+      await _dbService.updateTask(video.id, (t) {
+        t.cachedTranscript = transcript;
+      });
 
-      state = state.copyWith(currentVideo: video, cachedSystemPrompt: null);
+      final fresh = await _dbService.getTask(video.id);
+      if (fresh != null && state.currentVideo?.id == video.id) {
+        state = state.copyWith(currentVideo: fresh, cachedSystemPrompt: null);
+      }
 
-      return t ?? "No transcript available.";
+      return transcript ?? "No transcript available.";
     } catch (e) {
       return video.cachedDescription ?? "No transcript available.";
     }

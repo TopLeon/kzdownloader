@@ -67,7 +67,7 @@ class _PlaylistCardState extends ConsumerState<PlaylistCard> {
           ),
         ],
       ),
-    );
+    ).whenComplete(controller.dispose);
   }
 
   void _confirmDelete() {
@@ -278,7 +278,7 @@ void showAddMusicUrlDialog(BuildContext context, WidgetRef ref) {
         ),
       ],
     ),
-  );
+  ).whenComplete(urlController.dispose);
 }
 
 List<DownloadTask> filterMusicTasks(

@@ -24,11 +24,11 @@ EXTERNAL SOURCES:
     :path: Flutter/ephemeral/.symlinks/plugins/window_manager/macos
 
 SPEC CHECKSUMS:
-  FlutterMacOS: d0db08ddef1a9af05a5ec4b724367152bb0500b1
+  FlutterMacOS: c232990155153907050900a2e175c7773903ba4e
   isar_community_flutter_libs: d3749f6775866378fc78328b10f1397a05fba673
   rhttp_plus: f9ec60a955343fd2fe33f9a9aa9607c46150df0e
   window_manager: 3a1844359a6295ab1e47659b1a777e36773cd6e8
 
-PODFILE CHECKSUM: 7fe24fb35996f61fa37b212c9e8146761e94e5fb
+PODFILE CHECKSUM: f09a8db64020d194bc6308a49610963f42c0b420
 
 COCOAPODS: 1.16.2

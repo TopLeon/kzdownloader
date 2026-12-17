@@ -1,23 +1,26 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as stdhttp;
 import 'package:rhttp_plus/rhttp_plus.dart';
+import 'package:kzdownloader/core/download/logic/speed_tracker.dart';
 import 'package:kzdownloader/core/download/strategies/download_strategy.dart';
 import 'package:kzdownloader/core/services/settings_service.dart';
 import 'package:kzdownloader/core/utils/m3u8_utils.dart';
 import 'package:kzdownloader/core/utils/utils.dart';
 import 'package:kzdownloader/models/download_task.dart';
 import 'package:path_provider/path_provider.dart';
-import 'dart:convert';
 import 'package:encrypt/encrypt.dart' as encrypt;
 
 /// Strategy for downloading HLS (M3U8) streams.
 ///
-/// Handles master → variant resolution, segment downloading,
-/// AES-128 decryption, and concatenation into a single output file.
+/// Handles master → variant resolution, segment downloading with retries and
+/// connection pooling, AES-128 decryption, and concatenation into a single output file.
 class M3U8Strategy extends DownloadStrategy {
   bool _isCancelled = false;
+  int _completedSegments = 0;
+  stdhttp.Client? _httpClient;
 
   /// Optional: which variant to select from a master playlist (0-indexed).
   /// If null, picks the first (best quality) variant.
@@ -36,25 +39,36 @@ class M3U8Strategy extends DownloadStrategy {
   Future<void> start(
       {String? format, String? quality, bool isAudio = false}) async {
     _isCancelled = false;
+    final client = stdhttp.Client();
+    _httpClient = client;
 
     try {
       final task = await db.getTask(taskId);
       if (task == null) throw Exception('Task $taskId not found');
+
+      // Preserve any existing step details (e.g. m3u8_completed on resume)
+      Map<String, dynamic> existingDetails = {};
+      if (task.stepDetailsJson != null && task.stepDetailsJson!.isNotEmpty) {
+        try {
+          existingDetails =
+              Map<String, dynamic>.from(jsonDecode(task.stepDetailsJson!));
+        } catch (_) {}
+      }
 
       // 1. Fetch top-level M3U8
       final topContent = await _fetchContent(task.url);
       var result = M3U8Utils.parseHLS(topContent);
       var currentBaseUrl = task.url;
 
-      // 2. If master playlist, resolve to media playlist (pick best variant)
+      // 2. If master playlist, resolve to media playlist (pick selected or best variant)
       if (result.isMasterPlaylist) {
         if (result.variants.isEmpty) {
           throw Exception('Master playlist has no variants');
         }
 
-        // Pick variant by user selection or default to best (first)
-        final variantIndex =
-            selectedVariantIndex?.clamp(0, result.variants.length - 1) ?? 0;
+        final savedVariant = existingDetails['selectedVariantIndex'] as int?;
+        final variantIndex = (selectedVariantIndex ?? savedVariant ?? 0)
+            .clamp(0, result.variants.length - 1);
         final selectedVariant = result.variants[variantIndex];
         final variantUrl =
             M3U8Utils.resolveUrl(currentBaseUrl, selectedVariant.url);
@@ -63,15 +77,17 @@ class M3U8Strategy extends DownloadStrategy {
             '[M3U8] Resolved variant #$variantIndex: ${selectedVariant.resolution ?? "unknown"} '
             '(${selectedVariant.bandwidth ?? 0} bps)');
 
-        // Store selected variant metadata in stepDetailsJson
-        task.stepDetailsJson = jsonEncode({
+        // Merge variant metadata into stepDetailsJson without clobbering m3u8_completed
+        existingDetails.addAll({
           'selectedVariantIndex': variantIndex,
           'resolution': selectedVariant.resolution,
           'bandwidth': selectedVariant.bandwidth,
           'codecs': selectedVariant.codecs,
           'frameRate': selectedVariant.frameRate,
         });
-        await db.saveTask(task);
+        await db.updateTask(taskId, (t) {
+          t.stepDetailsJson = jsonEncode(existingDetails);
+        });
 
         final variantContent = await _fetchContent(variantUrl);
         result = M3U8Utils.parseHLS(variantContent);
@@ -99,15 +115,7 @@ class M3U8Strategy extends DownloadStrategy {
       debugPrint('[M3U8] Found ${result.segments.length} segments, '
           'encryption: ${result.encryption?.method ?? "NONE"}');
 
-      // 4. Update container task
-      task.title ??= _extractPlaylistName(task.url);
-      task.playlistTotalVideos = result.segments.length;
-      task.playlistCompletedVideos = 0;
-      task.isPlaylistContainer = true;
-      task.downloadStatus = WorkStatus.running;
-      await db.saveTask(task);
-
-      // 5. Resolve target directory and output file
+      // 4. Resolve target directory and output file
       final settings = SettingsService();
       final userPath = targetDirOverride ?? await settings.getDownloadPath();
       final baseDir = userPath ??
@@ -115,18 +123,32 @@ class M3U8Strategy extends DownloadStrategy {
                   await getApplicationDocumentsDirectory())
               .path;
 
-      final sanitizedTitle =
-          FileUtils.sanitizeFilename(task.title ?? 'M3U8 Video');
+      final taskTitle = task.title ?? _extractPlaylistName(task.url);
+      final sanitizedTitle = FileUtils.sanitizeFilename(taskTitle);
       final outputDir = '$baseDir${Platform.pathSeparator}$sanitizedTitle';
       await Directory(outputDir).create(recursive: true);
-
-      task.dirPath = outputDir;
-      await db.saveTask(task);
 
       final outputPath =
           '$outputDir${Platform.pathSeparator}$sanitizedTitle.ts';
 
-      // 6. Fetch encryption key if needed
+      int completed = (existingDetails['m3u8_completed'] as int?) ?? 0;
+      final outputFile = File(outputPath);
+      if (completed > 0 && !await outputFile.exists()) {
+        completed = 0;
+      }
+      _completedSegments = completed;
+
+      // Update container task
+      await db.updateTask(taskId, (t) {
+        t.title ??= taskTitle;
+        t.playlistTotalVideos = result.segments.length;
+        t.playlistCompletedVideos = completed;
+        t.isPlaylistContainer = true;
+        t.dirPath = outputDir;
+        t.downloadStatus = WorkStatus.running;
+      });
+
+      // 5. Fetch encryption key if needed
       Uint8List? encryptionKey;
       Uint8List? encryptionIV;
 
@@ -137,13 +159,15 @@ class M3U8Strategy extends DownloadStrategy {
             M3U8Utils.resolveUrl(currentBaseUrl, result.encryption!.keyUri!);
         debugPrint('[M3U8] Fetching encryption key from: $keyUrl');
 
-        final keyHttpResponse = await stdhttp.get(Uri.parse(keyUrl));
+        final keyHttpResponse = await client
+            .get(Uri.parse(keyUrl))
+            .timeout(const Duration(seconds: 20));
 
         if (keyHttpResponse.statusCode == 200) {
           encryptionKey = keyHttpResponse.bodyBytes;
         } else {
-          debugPrint(
-              '[M3U8] Warning: Failed to fetch encryption key: HTTP ${keyHttpResponse.statusCode}');
+          throw Exception(
+              'Failed to fetch encryption key: HTTP ${keyHttpResponse.statusCode}');
         }
 
         if (result.encryption!.iv != null) {
@@ -151,44 +175,31 @@ class M3U8Strategy extends DownloadStrategy {
         }
       }
 
-      // 7. Download segments sequentially and concatenate
-      int completed = 0;
-      if (task.stepDetailsJson != null && task.stepDetailsJson!.isNotEmpty) {
-        try {
-          final json = jsonDecode(task.stepDetailsJson!);
-          if (json['m3u8_completed'] != null) {
-            completed = json['m3u8_completed'] as int;
-          }
-        } catch (_) {}
-      }
-
+      // 6. Download segments sequentially with pooled HTTP client & retries
       final mode = completed > 0 ? FileMode.append : FileMode.write;
-      final outputFile = File(outputPath);
       final sink = outputFile.openWrite(mode: mode);
 
-      // Read speed limit: per-download override takes precedence over global
       final globalSpeedLimit = await settings.getGlobalSpeedLimitBps();
       final speedLimitBps = speedLimitBpsOverride ?? globalSpeedLimit;
 
       final totalSegments = result.segments.length;
+      final speedTracker = SpeedTracker()..start();
+      int totalBytesDownloaded = 0;
 
       try {
         for (int i = completed; i < totalSegments && !_isCancelled; i++) {
           final segment = result.segments[i];
           final segmentUrl = M3U8Utils.resolveUrl(currentBaseUrl, segment.url);
 
-          // Download segment with optional throttle
           final sw = Stopwatch()..start();
-          final segResponse = await stdhttp.get(Uri.parse(segmentUrl));
+          Uint8List segmentData =
+              await _downloadSegmentWithRetry(client, segmentUrl, i);
           sw.stop();
 
-          if (segResponse.statusCode != 200) {
-            debugPrint(
-                '[M3U8] Segment $i failed: HTTP ${segResponse.statusCode}');
-            continue;
-          }
+          if (_isCancelled) break;
 
-          Uint8List segmentData = segResponse.bodyBytes;
+          totalBytesDownloaded += segmentData.length;
+          final currentSpeed = speedTracker.update(totalBytesDownloaded);
 
           // Throttle: if speed limit is set, delay proportionally
           if (speedLimitBps > 0) {
@@ -200,71 +211,116 @@ class M3U8Strategy extends DownloadStrategy {
             }
           }
 
-          // Decrypt if needed
+          if (_isCancelled) break;
+
+          // Decrypt if needed (HLS spec uses mediaSequence + segment index when IV is absent)
           if (encryptionKey != null && result.encryption?.method == 'AES-128') {
             segmentData = _decryptSegment(
               segmentData,
               encryptionKey,
               encryptionIV,
-              i,
+              result.mediaSequence + i,
             );
           }
 
-          // Write to output
+          // Write to output and flush before advancing completed counter
           sink.add(segmentData);
-
           completed++;
+          _completedSegments = completed;
 
-          // Update progress
+          // Update live UI progress
           updateProgress({
             'progress': completed / totalSegments,
-            'downloadSpeed': null,
+            'downloadSpeed': currentSpeed > 0
+                ? SpeedTracker.formatSpeed(currentSpeed)
+                : null,
             'childTitle': '${segment.duration?.toStringAsFixed(1) ?? "?"}s',
             'childProgress': completed / totalSegments,
           });
 
           // Update container in DB periodically (every 10 segments)
           if (completed % 10 == 0 || completed == totalSegments) {
-            final container = await db.getTask(taskId);
-            if (container != null) {
+            existingDetails['m3u8_completed'] = completed;
+            await db.updateTask(taskId, (container) {
               container.playlistCompletedVideos = completed;
               container.progress = completed / totalSegments;
-              await db.saveTask(container);
-            }
+              container.stepDetailsJson = jsonEncode(existingDetails);
+            });
           }
         }
       } finally {
+        await sink.flush();
         await sink.close();
       }
 
       if (!_isCancelled) {
-        // Set file path on the container task
-        final container = await db.getTask(taskId);
-        if (container != null) {
+        existingDetails['m3u8_completed'] = completed;
+        await db.updateTask(taskId, (container) {
           container.downloadStatus = WorkStatus.completed;
           container.progress = 1.0;
           container.completedAt = DateTime.now();
           container.filePath = outputPath;
           container.playlistCompletedVideos = completed;
-          await db.saveTask(container);
-        }
+          container.stepDetailsJson = jsonEncode(existingDetails);
+        });
         removeProgress();
       }
     } catch (e) {
       if (_isCancelled) return;
       await handleError(e);
       rethrow;
+    } finally {
+      client.close();
+      if (_httpClient == client) {
+        _httpClient = null;
+      }
     }
+  }
+
+  Future<Uint8List> _downloadSegmentWithRetry(
+    stdhttp.Client client,
+    String segmentUrl,
+    int index, {
+    int maxRetries = 4,
+  }) async {
+    Object? lastError;
+    for (int attempt = 0; attempt < maxRetries; attempt++) {
+      if (_isCancelled) throw Exception('Download cancelled');
+      try {
+        final response = await client
+            .get(Uri.parse(segmentUrl))
+            .timeout(const Duration(seconds: 30));
+        if (response.statusCode == 200) {
+          return response.bodyBytes;
+        }
+        lastError = Exception('HTTP ${response.statusCode}');
+        // Don't retry permanent client errors (except 429)
+        if (response.statusCode >= 400 &&
+            response.statusCode < 500 &&
+            response.statusCode != 429) {
+          break;
+        }
+      } catch (e) {
+        lastError = e;
+      }
+      if (attempt < maxRetries - 1 && !_isCancelled) {
+        await Future.delayed(Duration(milliseconds: 500 * (1 << attempt)));
+      }
+    }
+    throw Exception('Segment $index failed after $maxRetries attempts: $lastError');
   }
 
   @override
   Future<void> pause() async {
     _isCancelled = true;
-    final task = await db.getTask(taskId);
-    if (task != null) {
-      task.downloadStatus = WorkStatus.paused;
+    _httpClient?.close();
+    _httpClient = null;
 
-      // Save current segment progress
+    await db.updateTask(taskId, (task) {
+      task.downloadStatus = WorkStatus.paused;
+      task.playlistCompletedVideos = _completedSegments;
+
+      // Save exact number of written segments to prevent duplication on resume
       Map<String, dynamic> details = {};
       if (task.stepDetailsJson != null && task.stepDetailsJson!.isNotEmpty) {
         try {
@@ -272,17 +328,17 @@ class M3U8Strategy extends DownloadStrategy {
               Map<String, dynamic>.from(jsonDecode(task.stepDetailsJson!));
         } catch (_) {}
       }
-      details['m3u8_completed'] = task.playlistCompletedVideos ?? 0;
+      details['m3u8_completed'] = _completedSegments;
       task.stepDetailsJson = jsonEncode(details);
-
-      await db.saveTask(task);
-    }
+    });
     removeProgress();
   }
 
   @override
   Future<void> cancel() async {
     _isCancelled = true;
+    _httpClient?.close();
+    _httpClient = null;
     removeProgress();
   }
 
@@ -304,16 +360,16 @@ class M3U8Strategy extends DownloadStrategy {
     Uint8List data,
     Uint8List key,
     Uint8List? iv,
-    int segmentIndex,
+    int sequenceNumber,
   ) {
     try {
       final encKey = encrypt.Key(key);
 
-      // If no explicit IV, use segment sequence number as IV (HLS spec)
+      // If no explicit IV, use segment media sequence number as IV (HLS spec RFC 8216)
       final encIV = iv != null
           ? encrypt.IV(iv)
-          : encrypt
-              .IV(Uint8List(16)..buffer.asByteData().setInt64(8, segmentIndex));
+          : encrypt.IV(
+              Uint8List(16)..buffer.asByteData().setInt64(8, sequenceNumber));
 
       final encrypter = encrypt.Encrypter(
           encrypt.AES(encKey, mode: encrypt.AESMode.cbc, padding: null));
@@ -324,7 +380,7 @@ class M3U8Strategy extends DownloadStrategy {
 
       return _removePKCS7Padding(Uint8List.fromList(decrypted));
     } catch (e) {
-      debugPrint('[M3U8] Decryption failed for segment $segmentIndex: $e');
+      debugPrint('[M3U8] Decryption failed for segment $sequenceNumber: $e');
       // Return raw data as fallback
       return data;
     }
@@ -336,10 +392,15 @@ class M3U8Strategy extends DownloadStrategy {
     final padLen = data.last;
     if (padLen > 0 && padLen <= 16 && padLen <= data.length) {
       // Verify all padding bytes are correct
-      final allMatch =
-          data.sublist(data.length - padLen).every((b) => b == padLen);
+      bool allMatch = true;
+      for (int i = data.length - padLen; i < data.length; i++) {
+        if (data[i] != padLen) {
+          allMatch = false;
+          break;
+        }
+      }
       if (allMatch) {
-        return Uint8List.fromList(data.sublist(0, data.length - padLen));
+        return Uint8List.sublistView(data, 0, data.length - padLen);
       }
     }
     return data;
@@ -354,11 +415,11 @@ class M3U8Strategy extends DownloadStrategy {
     // Pad to 32 hex chars (16 bytes)
     hex = hex.padLeft(32, '0');
 
-    final bytes = <int>[];
+    final bytes = Uint8List(hex.length ~/ 2);
     for (int i = 0; i < hex.length; i += 2) {
-      bytes.add(int.parse(hex.substring(i, i + 2), radix: 16));
+      bytes[i ~/ 2] = int.parse(hex.substring(i, i + 2), radix: 16);
     }
-    return Uint8List.fromList(bytes);
+    return bytes;
   }
 
   /// Extracts a playlist name from the URL path.

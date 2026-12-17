@@ -29,30 +29,40 @@ class SpeedTracker {
   // Updates speed calculation with the current total received bytes.
   // Returns the blended display speed in bytes/sec, or 0 if no time has passed.
   double update(int totalReceived) {
+    if (_lastUpdate == null) {
+      start(initialBytes: totalReceived);
+      return 0.0;
+    }
+
     final now = DateTime.now();
     final elapsed = now.difference(_lastUpdate!).inMilliseconds;
     if (elapsed < 300) return displaySpeed;
 
     final diff = totalReceived - _lastDownloaded;
 
-    // EMA speed
+    // EMA speed (decay toward 0 when stalled so speed doesn't freeze)
     if (diff > 0) {
       final timeSec = elapsed / 1000.0;
       final instant = diff / timeSec;
       _emaSpeed = _emaSpeed == 0
           ? instant
           : _emaAlpha * instant + (1 - _emaAlpha) * _emaSpeed;
+      _sessionDownloaded += diff;
+    } else if (diff == 0) {
+      _emaSpeed = (1 - _emaAlpha) * _emaSpeed;
+      if (_emaSpeed < 1.0) _emaSpeed = 0.0;
     }
 
     // Session average speed
-    _sessionDownloaded += diff;
     final sessionSec =
         now.difference(_sessionStart).inMicroseconds / 1000000.0;
     if (sessionSec > 0.5 && _sessionDownloaded > 0) {
       _sessionAvgSpeed = _sessionDownloaded / sessionSec;
     }
 
-    _lastDownloaded = totalReceived;
+    if (totalReceived > _lastDownloaded) {
+      _lastDownloaded = totalReceived;
+    }
     _lastUpdate = now;
     return displaySpeed;
   }

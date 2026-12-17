@@ -98,9 +98,13 @@ class _YouTubePlaylistCardState extends ConsumerState<YouTubePlaylistCard> {
         ? colorScheme.tertiary
         : Theme.of(context).scaffoldBackgroundColor;
 
-    // Watch live progress for immediate UI updates
-    final liveProgressMap = ref.watch(activeDownloadProgressProvider);
-    final live = liveProgressMap[widget.playlist.id];
+    // Watch only this playlist's live progress entry
+    final live = ref.watch(
+      activeDownloadProgressProvider.select((m) => m[widget.playlist.id]),
+    );
+    final variantMeta = _isM3U8 ? _variantMeta : null;
+    final effectiveProgress =
+        (live?['progress'] as num?)?.toDouble() ?? widget.playlist.progress;
 
     // Consider downloading active if status is 'downloading' OR if there's live progress data
     final isDownloading =
@@ -226,7 +230,7 @@ class _YouTubePlaylistCardState extends ConsumerState<YouTubePlaylistCard> {
                                     // Channel
                                     if (widget.playlist.channelName != null)
                                       Text(
-                                        '${widget.playlist.url.split('/')[2].replaceAll("www.", "")} - ${widget.playlist.channelName!}',
+                                        '${UrlUtils.extractDisplayHost(widget.playlist.url)} - ${widget.playlist.channelName!}',
                                         style: GoogleFonts.montserrat(
                                             fontSize: 12,
                                             color: Theme.of(context)
@@ -263,10 +267,10 @@ class _YouTubePlaylistCardState extends ConsumerState<YouTubePlaylistCard> {
                                             ),
                                             const SizedBox(width: 6),
                                             // Resolution from variant metadata
-                                            if (_variantMeta?['resolution'] !=
+                                            if (variantMeta?['resolution'] !=
                                                 null) ...[
                                               Text(
-                                                _variantMeta!['resolution']
+                                                variantMeta!['resolution']
                                                     as String,
                                                 style: TextStyle(
                                                     fontSize: 12,
@@ -276,10 +280,10 @@ class _YouTubePlaylistCardState extends ConsumerState<YouTubePlaylistCard> {
                                               const SizedBox(width: 6),
                                             ],
                                             // FPS
-                                            if (_variantMeta?['frameRate'] !=
+                                            if (variantMeta?['frameRate'] !=
                                                 null) ...[
                                               Text(
-                                                '${(_variantMeta!['frameRate'] as num).toStringAsFixed(0)}fps',
+                                                '${(variantMeta!['frameRate'] as num).toStringAsFixed(0)}fps',
                                                 style: TextStyle(
                                                     fontSize: 12,
                                                     color: colorScheme
@@ -328,7 +332,8 @@ class _YouTubePlaylistCardState extends ConsumerState<YouTubePlaylistCard> {
                                       ClipRRect(
                                         borderRadius: BorderRadius.circular(4),
                                         child: LinearProgressIndicator(
-                                          value: widget.playlist.progress,
+                                          value:
+                                              effectiveProgress.clamp(0.0, 1.0),
                                           backgroundColor: colorScheme.primary
                                               .withValues(alpha: 0.2),
                                           minHeight: 3,

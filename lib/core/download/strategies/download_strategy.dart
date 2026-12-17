@@ -3,7 +3,7 @@ import 'package:kzdownloader/core/services/db_service.dart';
 import 'package:kzdownloader/models/download_task.dart';
 import 'package:kzdownloader/core/utils/utils.dart';
 import 'package:flutter/foundation.dart';
-import 'package:riverpod/riverpod.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 // Base class for all download strategies.
 // Concrete strategies implement start/pause/cancel and use the shared template methods.

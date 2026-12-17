@@ -3,32 +3,73 @@ import 'package:kzdownloader/models/download_task.dart';
 import 'package:kzdownloader/l10n/arb/app_localizations.dart';
 
 class UrlUtils {
+  static const _ytDlpDomains = [
+    'youtube.com',
+    'youtu.be',
+    'dailymotion.com',
+    'dai.ly',
+    'vimeo.com',
+    'twitch.tv',
+    'tiktok.com',
+    'instagram.com',
+    'facebook.com',
+    'fb.watch',
+    'twitter.com',
+    'x.com',
+    'reddit.com',
+    'soundcloud.com',
+    'mixcloud.com',
+    'bandcamp.com',
+  ];
+
+  static const _videoDomains = [
+    'youtube.com',
+    'youtu.be',
+    'vimeo.com',
+    'twitch.tv',
+    'dailymotion.com',
+    'dai.ly',
+    'tiktok.com',
+    'facebook.com',
+    'fb.watch',
+    'instagram.com',
+  ];
+
+  static const _musicDomains = [
+    'spotify.com',
+    'soundcloud.com',
+    'bandcamp.com',
+    'mixcloud.com',
+  ];
+
+  static final _urlRegExp = RegExp(
+    r"(https?:\/\/(?:www\.|(?!www))[a-zA-Z0-9][a-zA-Z0-9-]+[a-zA-Z0-9]\.[^\s]{2,}|www\.[a-zA-Z0-9][a-zA-Z0-9-]+[a-zA-Z0-9]\.[^\s]{2,}|https?:\/\/[^\s]+)",
+    caseSensitive: false,
+  );
+
+  /// Matches exact domain or subdomain (e.g. `x.com` matches `www.x.com`
+  /// but NOT `dropbox.com` or `linux.com`).
+  static bool _hostMatchesDomain(String host, String domain) {
+    return host == domain || host.endsWith('.$domain');
+  }
+
+  /// Safely extracts a display host without `www.` prefix.
+  static String extractDisplayHost(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri != null && uri.host.isNotEmpty) {
+      return uri.host.replaceFirst(RegExp(r'^www\.'), '');
+    }
+    return url;
+  }
+
   // Detects the provider (e.g., yt-dlp, http) based on the URL.
   static String detectProvider(String url) {
     try {
-      final uri = Uri.parse(url);
+      final uri = Uri.parse(url.trim());
       final host = uri.host.toLowerCase();
+      if (host.isEmpty) return 'http';
 
-      final ytDlpDomains = [
-        'youtube.com',
-        'youtu.be',
-        'dailymotion.com',
-        'dai.ly',
-        'vimeo.com',
-        'twitch.tv',
-        'tiktok.com',
-        'instagram.com',
-        'facebook.com',
-        'fb.watch',
-        'twitter.com',
-        'x.com',
-        'reddit.com',
-        'soundcloud.com',
-        'mixcloud.com',
-        'bandcamp.com'
-      ];
-
-      if (ytDlpDomains.any((domain) => host.contains(domain))) {
+      if (_ytDlpDomains.any((domain) => _hostMatchesDomain(host, domain))) {
         return 'yt-dlp';
       }
 
@@ -40,92 +81,26 @@ class UrlUtils {
 
   // Extracts the first valid URL from a given text.
   static String? extractUrl(String text) {
-    final RegExp urlRegExp = RegExp(
-      r"(https?:\/\/(?:www\.|(?!www))[a-zA-Z0-9][a-zA-Z0-9-]+[a-zA-Z0-9]\.[^\s]{2,}|www\.[a-zA-Z0-9][a-zA-Z0-9-]+[a-zA-Z0-9]\.[^\s]{2,}|https?:\/\/[^\s]+)",
-      caseSensitive: false,
-    );
-    final match = urlRegExp.firstMatch(text);
+    final match = _urlRegExp.firstMatch(text);
     return match?.group(0);
   }
 
   // Categorizes a URL into specific types like video or music.
   static TaskCategory detectCategory(String url) {
-    final lowerUrl = url.toLowerCase();
-
     if (isYouTubePlaylist(url)) {
       return TaskCategory.playlist;
     }
 
-    if (lowerUrl.contains('youtube.com') ||
-        lowerUrl.contains('youtu.be') ||
-        lowerUrl.contains('vimeo.com') ||
-        lowerUrl.contains('twitch.tv') ||
-        lowerUrl.contains('dailymotion.com') ||
-        lowerUrl.contains('dai.ly') ||
-        lowerUrl.contains('tiktok.com') ||
-        lowerUrl.contains('facebook.com') ||
-        lowerUrl.contains('instagram.com')) {
-      return TaskCategory.video;
-    }
-
-    if (lowerUrl.contains('spotify.com') ||
-        lowerUrl.contains('soundcloud.com') ||
-        lowerUrl.contains('bandcamp.com') ||
-        lowerUrl.contains('mixcloud.com')) {
-      return TaskCategory.music;
-    }
-
-    // Check file extension for direct downloads
-    /**
-    final uri = Uri.tryParse(url);
-    if (uri != null) {
-      final path = uri.path.toLowerCase();
-
-      // Document/Generic file extensions
-      if (path.endsWith('.pdf') ||
-          path.endsWith('.doc') ||
-          path.endsWith('.docx') ||
-          path.endsWith('.txt') ||
-          path.endsWith('.zip') ||
-          path.endsWith('.rar') ||
-          path.endsWith('.7z') ||
-          path.endsWith('.tar') ||
-          path.endsWith('.gz') ||
-          path.endsWith('.exe') ||
-          path.endsWith('.dmg') ||
-          path.endsWith('.apk') ||
-          path.endsWith('.iso') ||
-          path.endsWith('.xls') ||
-          path.endsWith('.xlsx') ||
-          path.endsWith('.ppt') ||
-          path.endsWith('.pptx')) {
-        return TaskCategory.generic;
-      }
-
-      // Video file extensions (direct links)
-      if (path.endsWith('.mp4') ||
-          path.endsWith('.avi') ||
-          path.endsWith('.mkv') ||
-          path.endsWith('.mov') ||
-          path.endsWith('.wmv') ||
-          path.endsWith('.flv') ||
-          path.endsWith('.webm') ||
-          path.endsWith('.m4v')) {
+    final uri = Uri.tryParse(url.trim());
+    final host = uri?.host.toLowerCase() ?? '';
+    if (host.isNotEmpty) {
+      if (_videoDomains.any((d) => _hostMatchesDomain(host, d))) {
         return TaskCategory.video;
       }
-
-      // Audio file extensions (direct links)
-      if (path.endsWith('.mp3') ||
-          path.endsWith('.wav') ||
-          path.endsWith('.flac') ||
-          path.endsWith('.aac') ||
-          path.endsWith('.ogg') ||
-          path.endsWith('.m4a') ||
-          path.endsWith('.wma')) {
+      if (_musicDomains.any((d) => _hostMatchesDomain(host, d))) {
         return TaskCategory.music;
       }
     }
-    **/
 
     return TaskCategory.generic;
   }
@@ -133,10 +108,11 @@ class UrlUtils {
   // Checks if the URL is a YouTube playlist.
   static bool isYouTubePlaylist(String url) {
     try {
-      final uri = Uri.parse(url);
+      final uri = Uri.parse(url.trim());
       final host = uri.host.toLowerCase();
 
-      if (!host.contains('youtube.com') && !host.contains('youtu.be')) {
+      if (!_hostMatchesDomain(host, 'youtube.com') &&
+          !_hostMatchesDomain(host, 'youtu.be')) {
         return false;
       }
 
@@ -295,19 +271,19 @@ class FileUtils {
   /// - Prefixes Windows reserved device names with [replacement].
   /// - Trims the result to [maxLength] characters.
   /// - Falls back to `'download'` when the result would otherwise be empty.
+  static final _forbiddenCharsRegex = RegExp(r'[<>:"/\\|?*\x00-\x1F]');
+  static final _trailingDotsSpacesRegex = RegExp(r'[. ]+$');
+
   static String sanitizeFilename(
     String name, {
     String replacement = '_',
     int maxLength = 200,
   }) {
     // 1. Replace forbidden characters and control characters.
-    var result = name.replaceAll(
-      RegExp(r'[<>:"/\\|?*\x00-\x1F]'),
-      replacement,
-    );
+    var result = name.replaceAll(_forbiddenCharsRegex, replacement);
 
     // 2. Strip trailing dots and spaces (Windows rejects them).
-    result = result.replaceAll(RegExp(r'[. ]+$'), '');
+    result = result.replaceAll(_trailingDotsSpacesRegex, '');
 
     // 3. Prefix reserved Windows device names to avoid conflicts.
     final stem = result.contains('.')

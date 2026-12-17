@@ -84,36 +84,36 @@ class LlmService {
 
   // Checks if Ollama is installed and running.
   Future<bool> isOllamaAvailable() async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
     try {
-      final client = HttpClient();
-      client.connectionTimeout = const Duration(seconds: 2);
-
       final request =
           await client.getUrl(Uri.parse('$_ollamaBaseUrl/api/tags'));
       final response = await request.close();
-
+      await response.drain<void>();
       return response.statusCode == 200;
-    } catch (e) {
+    } catch (_) {
       return false;
+    } finally {
+      client.close(force: true);
     }
   }
 
   // Checks if LM Studio is running and reachable.
   Future<bool> isLmStudioAvailable() async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
     try {
-      final client = HttpClient();
-      client.connectionTimeout = const Duration(seconds: 2);
-
       final modelsUrl = _getLmStudioModelsUrl();
       final request = await client.getUrl(Uri.parse(modelsUrl));
       if (_apiKey != null && _apiKey!.isNotEmpty) {
         request.headers.set('Authorization', 'Bearer $_apiKey');
       }
       final response = await request.close();
-
+      await response.drain<void>();
       return response.statusCode == 200;
-    } catch (e) {
+    } catch (_) {
       return false;
+    } finally {
+      client.close(force: true);
     }
   }
 
@@ -122,7 +122,8 @@ class LlmService {
   // but the models listing endpoint is at /api/v1/models.
   String _getLmStudioModelsUrl() {
     final baseUri = Uri.parse(_lmStudioBaseUrl);
-    return '${baseUri.scheme}://${baseUri.host}:${baseUri.port}/api/v1/models';
+    final portPart = baseUri.hasPort ? ':${baseUri.port}' : '';
+    return '${baseUri.scheme}://${baseUri.host}$portPart/api/v1/models';
   }
 
   // Fetches the list of available models.
@@ -137,10 +138,9 @@ class LlmService {
     }
 
     if (_activeProvider == LlmProvider.lmstudio) {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 3);
       try {
-        final client = HttpClient();
-        client.connectionTimeout = const Duration(seconds: 3);
-
         final modelsUrl = _getLmStudioModelsUrl();
         final request = await client.getUrl(Uri.parse(modelsUrl));
         if (_apiKey != null && _apiKey!.isNotEmpty) {
@@ -149,6 +149,7 @@ class LlmService {
         final response = await request.close();
 
         if (response.statusCode != 200) {
+          await response.drain<void>();
           throw Exception("LM Studio API error: ${response.statusCode}");
         }
 
@@ -173,11 +174,13 @@ class LlmService {
             if (paramsString != null && paramsString.isNotEmpty) {
               sizeInfo = paramsString;
               if (sizeBytes > 0) {
-                final sizeGb = (sizeBytes / (1024 * 1024 * 1024)).toStringAsFixed(1);
-                sizeInfo = '$paramsString · ${sizeGb} GB';
+                final sizeGb =
+                    (sizeBytes / (1024 * 1024 * 1024)).toStringAsFixed(1);
+                sizeInfo = '$paramsString · $sizeGb GB';
               }
             } else if (sizeBytes > 0) {
-              sizeInfo = '${(sizeBytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
+              sizeInfo =
+                  '${(sizeBytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
             }
 
             models.add(OllamaModelInfo(
@@ -191,6 +194,8 @@ class LlmService {
       } catch (e) {
         throw Exception(
             "Unable to connect to LM Studio. Make sure the server is running at $_lmStudioBaseUrl");
+      } finally {
+        client.close(force: true);
       }
     }
 
@@ -199,8 +204,9 @@ class LlmService {
         throw Exception("Google API Key is missing.");
       }
 
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 5);
       try {
-        final client = HttpClient();
         final request = await client.getUrl(
           Uri.parse(
               'https://generativelanguage.googleapis.com/v1beta/models?key=$_apiKey'),
@@ -208,6 +214,7 @@ class LlmService {
         final response = await request.close();
 
         if (response.statusCode != 200) {
+          await response.drain<void>();
           throw Exception("Google API error: ${response.statusCode}");
         }
 
@@ -217,8 +224,6 @@ class LlmService {
         List<OllamaModelInfo> models = [];
         if (data['models'] != null) {
           for (var m in data['models']) {
-            // Use 'name' field for API (e.g., "models/gemini-1.5-pro")
-            // Use 'displayName' for UI display (e.g., "Gemini 1.5 Pro")
             final String modelName = m['name'] ?? '';
             final String displayName = m['displayName'] ?? modelName;
 
@@ -246,18 +251,19 @@ class LlmService {
               size: '-',
               details: 'Gemini 2.5 Flash'),
         ];
+      } finally {
+        client.close(force: true);
       }
     }
 
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
     try {
-      final client = HttpClient();
-      client.connectionTimeout = const Duration(seconds: 2);
-
       final request =
           await client.getUrl(Uri.parse('$_ollamaBaseUrl/api/tags'));
       final response = await request.close();
 
       if (response.statusCode != 200) {
+        await response.drain<void>();
         throw Exception("Ollama replied with error: ${response.statusCode}");
       }
 
@@ -282,6 +288,8 @@ class LlmService {
     } catch (e) {
       throw Exception(
           "Unable to connect to Ollama. Make sure the app is running.");
+    } finally {
+      client.close(force: true);
     }
   }
 
@@ -403,9 +411,12 @@ class LlmService {
   Future<Stream<String>> _executeStreamChat(List<LlmMsg> messages,
       int maxTokens, Completer<void> doneCompleter) async {
     late StreamController<String> controller;
+    StreamSubscription<ChatResult>? upstreamSub;
 
     controller = StreamController<String>(
-      onCancel: () {
+      onCancel: () async {
+        await upstreamSub?.cancel();
+        upstreamSub = null;
         if (!doneCompleter.isCompleted) doneCompleter.complete();
       },
     );
@@ -427,7 +438,7 @@ $pendingSystemInstruction
 ### CONTEXT/INPUT:
 ${m.content}
 
-### REQURESTED ANSWER:
+### REQUESTED ANSWER:
 """;
             langchainMessages.add(ChatMessage.humanText(combinedContent));
             pendingSystemInstruction = null;
@@ -445,17 +456,23 @@ ${m.content}
 
       final stream = chatModel.stream(PromptValue.chat(langchainMessages));
 
-      stream.listen(
+      upstreamSub = stream.listen(
         (ChatResult res) {
-          final chunk = res.output.content;
-          controller.add(chunk);
+          if (!controller.isClosed) {
+            controller.add(res.output.content);
+          }
         },
         onDone: () {
+          upstreamSub = null;
           if (!controller.isClosed) controller.close();
           if (!doneCompleter.isCompleted) doneCompleter.complete();
         },
         onError: (e) {
-          if (!controller.isClosed) controller.addError(e);
+          upstreamSub = null;
+          if (!controller.isClosed) {
+            controller.addError(e);
+            controller.close();
+          }
           if (!doneCompleter.isCompleted) doneCompleter.complete();
         },
       );

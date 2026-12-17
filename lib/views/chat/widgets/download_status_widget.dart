@@ -269,19 +269,24 @@ class DownloadStatusWidget extends ConsumerWidget {
     );
   }
 
-  /// Parses a formatted speed string like "10.50 MB/s" to bytes/sec.
+  static final _speedRegex = RegExp(r'^([\d.]+)\s*([a-zA-Z]+)(?:/s)?$');
+
+  /// Parses formatted speed strings like "10.50 MB/s" or "10.50MiB/s" to bytes/sec.
   static double _parseSpeedToBytes(String s) {
-    final clean = s.replaceFirst(RegExp(r'/s$'), '').trim();
-    final parts = clean.split(' ');
-    if (parts.length != 2) return 0;
-    final value = double.tryParse(parts[0]) ?? 0;
-    final unit = parts[1].toUpperCase();
-    const units = {'B': 1, 'KB': 1024, 'MB': 1048576, 'GB': 1073741824};
-    // also handle IEC units from yt-dlp (KiB, MiB, GiB)
-    const iecUnits = {'KIB': 1024, 'MIB': 1048576, 'GIB': 1073741824};
-    final multiplier =
-        units[unit] ?? iecUnits[unit.replaceAll('I', '')] ?? 1;
-    return value * multiplier;
+    final match = _speedRegex.firstMatch(s.trim());
+    if (match == null) return 0;
+    final value = double.tryParse(match.group(1)!) ?? 0;
+    final unit = match.group(2)!.toUpperCase();
+    const units = {
+      'B': 1.0,
+      'KB': 1024.0,
+      'KIB': 1024.0,
+      'MB': 1048576.0,
+      'MIB': 1048576.0,
+      'GB': 1073741824.0,
+      'GIB': 1073741824.0,
+    };
+    return value * (units[unit] ?? 1.0);
   }
 
   Future<void> _confirmCancelAll(

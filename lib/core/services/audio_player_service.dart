@@ -5,7 +5,9 @@ part 'audio_player_service.g.dart';
 
 @Riverpod(keepAlive: true)
 AudioPlayerService audioPlayerService(Ref ref) {
-  return AudioPlayerService();
+  final service = AudioPlayerService();
+  ref.onDispose(() => service.dispose());
+  return service;
 }
 
 // Represents the current state of the audio player.
@@ -90,15 +92,20 @@ class AudioStateNotifier extends _$AudioStateNotifier {
         await service.play();
       }
     } else {
-      state = state.copyWith(
-        currentFilePath: filePath,
-        currentThumbnail: thumbnail,
-        currentTitle: title,
-        currentChannel: channel,
-        currentTaskId: taskId,
-      );
-      await service.setUrl(filePath);
-      await service.play();
+      try {
+        await service.setUrl(filePath);
+        state = state.copyWith(
+          currentFilePath: filePath,
+          currentThumbnail: thumbnail,
+          currentTitle: title,
+          currentChannel: channel,
+          currentTaskId: taskId,
+        );
+        await service.play();
+      } catch (_) {
+        state = AudioState();
+        rethrow;
+      }
     }
   }
 
@@ -134,8 +141,12 @@ class AudioPlayerService {
   Future<void> stop() async {
     await player.stop();
   }
+
+  Future<void> dispose() async {
+    await player.dispose();
+  }
 }
 
 final currentlyPlayingProvider = Provider<int?>((ref) {
-  return ref.watch(audioStateProvider).currentTaskId;
+  return ref.watch(audioStateProvider.select((s) => s.currentTaskId));
 });

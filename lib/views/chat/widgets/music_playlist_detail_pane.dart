@@ -210,10 +210,10 @@ class _PlaylistDetailPaneState extends ConsumerState<PlaylistDetailPane> {
     // Get playlist tracks via IsarLinks
     final playlistTracks = currentPlaylist.tasks.toList();
 
-    // Watch currently playing track and its actual play state
+    // Watch only currently playing track ID and play/pause flag (ignore high-frequency position ticks)
     final currentlyPlayingId = ref.watch(currentlyPlayingProvider);
-    final audioState = ref.watch(audioStateProvider);
-    final isAudioActuallyPlaying = audioState.isPlaying;
+    final isAudioActuallyPlaying =
+        ref.watch(audioStateProvider.select((s) => s.isPlaying));
 
     return Container(
       width: MediaQuery.of(context).size.width * 0.3 < 550
@@ -687,6 +687,7 @@ class ImportM3U8ConfirmDialog extends StatelessWidget {
   final List<M3U8Entry> toDownloadEntries;
 
   const ImportM3U8ConfirmDialog({
+    super.key,
     required this.localCount,
     required this.toDownloadEntries,
   });

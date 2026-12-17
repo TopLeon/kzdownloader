@@ -163,6 +163,7 @@ class _StartupScreenState extends ConsumerState<StartupScreen> {
     if (path == null) sequence.add(_StartupStep.downloadPath);
     sequence.add(_StartupStep.progress);
 
+    if (!mounted) return;
     setState(() {
       _stepSequence = sequence;
       _step = sequence.first;
@@ -259,7 +260,9 @@ class _StartupScreenState extends ConsumerState<StartupScreen> {
 
   Future<void> _continueFromAiProvider() async {
     if (_aiChoice == null) return;
-    if (_aiChoice == _AiChoice.ollama) {
+    if (_aiChoice == _AiChoice.skip) {
+      await SettingsService().setAiModel('skip');
+    } else if (_aiChoice == _AiChoice.ollama) {
       setState(() => _aiDetailLoading = true);
       try {
         _isOllamaAvailable = await LlmService().isOllamaAvailable();
@@ -270,8 +273,10 @@ class _StartupScreenState extends ConsumerState<StartupScreen> {
           }
         }
       } catch (_) {}
+      if (!mounted) return;
       setState(() => _aiDetailLoading = false);
     }
+    if (!mounted) return;
     _goNext();
   }
 
@@ -340,8 +345,10 @@ class _StartupScreenState extends ConsumerState<StartupScreen> {
       } catch (_) {
         await settings.setAiModel('none');
       }
+      if (!mounted) return;
       setState(() => _aiDetailLoading = false);
     }
+    if (!mounted) return;
     _goNext();
   }
 
@@ -349,7 +356,7 @@ class _StartupScreenState extends ConsumerState<StartupScreen> {
 
   Future<void> _pickFolder() async {
     final result = await FilePicker.platform.getDirectoryPath();
-    if (result != null) setState(() => _downloadPath = result);
+    if (result != null && mounted) setState(() => _downloadPath = result);
   }
 
   Future<void> _continueFromDownloadPath() async {
@@ -370,6 +377,11 @@ class _StartupScreenState extends ConsumerState<StartupScreen> {
       await _binariesFuture;
     } catch (e) {
       if (mounted) setState(() => _binaryError = e.toString());
+      return;
+    }
+
+    if (_binaryError != null) {
+      _navigationTriggered = false;
       return;
     }
 

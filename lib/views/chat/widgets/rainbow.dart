@@ -32,7 +32,22 @@ class _RainbowAnimatedBorderForeverState
     _controller = AnimationController(
       vsync: this,
       duration: const Duration(seconds: 2),
-    )..repeat();
+    );
+    if (!widget.disabled) {
+      _controller.repeat();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant RainbowAnimatedBorderForever oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.disabled != oldWidget.disabled) {
+      if (widget.disabled) {
+        _controller.stop();
+      } else {
+        _controller.repeat();
+      }
+    }
   }
 
   @override
@@ -49,17 +64,19 @@ class _RainbowAnimatedBorderForeverState
     return Stack(
       children: [
         Positioned.fill(
-          child: AnimatedBuilder(
-            animation: _controller,
-            builder: (context, child) {
-              return CustomPaint(
-                painter: _CometBorderPainter2(
-                  progress: _controller.value,
-                  borderWidth: 2,
-                  radius: widget.borderRadius + 2,
-                ),
-              );
-            },
+          child: RepaintBoundary(
+            child: AnimatedBuilder(
+              animation: _controller,
+              builder: (context, child) {
+                return CustomPaint(
+                  painter: _CometBorderPainter2(
+                    progress: _controller.value,
+                    borderWidth: 2,
+                    radius: widget.borderRadius + 2,
+                  ),
+                );
+              },
+            ),
           ),
         ),
         Padding(
@@ -84,6 +101,7 @@ class AiButton extends StatefulWidget {
 class _AiButtonState extends State<AiButton>
     with SingleTickerProviderStateMixin {
   late AnimationController _controller;
+  Timer? _initialStopTimer;
   bool _isAnimating = true;
   final double _borderRadius = 16.0;
   final double _strokeWidth = 2.0;
@@ -98,7 +116,7 @@ class _AiButtonState extends State<AiButton>
       duration: const Duration(seconds: 2),
     )..repeat();
 
-    Timer(_animationDuration, () {
+    _initialStopTimer = Timer(_animationDuration, () {
       if (mounted) {
         setState(() {
           _isAnimating = false;
@@ -110,6 +128,7 @@ class _AiButtonState extends State<AiButton>
 
   @override
   void dispose() {
+    _initialStopTimer?.cancel();
     _controller.dispose();
     super.dispose();
   }

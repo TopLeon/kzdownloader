@@ -19,12 +19,6 @@ class DbService {
       );
     } catch (e) {
       debugPrint('Database schema error, recreating: $e');
-      await Isar.open(
-        [DownloadTaskSchema, PlaylistSchema],
-        directory: dir.path,
-        name: 'temp_${DateTime.now().millisecondsSinceEpoch}',
-      ).then((tempIsar) => tempIsar.close());
-
       final dbPath = '${dir.path}/default.isar';
       final lockPath = '${dir.path}/default.isar.lock';
       try {
@@ -54,6 +48,49 @@ class DbService {
   // Finds a task matching the given URL.
   Future<DownloadTask?> findTaskByUrl(String url) async {
     return await isar.downloadTasks.filter().urlEqualTo(url).findFirst();
+  }
+
+  // Retrieves all child tasks belonging to a playlist container.
+  Future<List<DownloadTask>> getTasksByPlaylistParent(int parentId) async {
+    return await isar.downloadTasks
+        .filter()
+        .playlistParentIdEqualTo(parentId)
+        .findAll();
+  }
+
+  // Retrieves tasks matching a specific download status.
+  Future<List<DownloadTask>> getTasksByDownloadStatus(WorkStatus status) async {
+    return await isar.downloadTasks
+        .filter()
+        .downloadStatusEqualTo(status)
+        .findAll();
+  }
+
+  // Deletes multiple tasks in a single transaction.
+  Future<void> deleteTasks(List<int> ids) async {
+    if (ids.isEmpty) return;
+    await isar.writeTxn(() async {
+      await isar.downloadTasks.deleteAll(ids);
+    });
+  }
+
+  // Atomically updates multiple tasks in a single write transaction.
+  Future<void> updateTasksBatch(
+      List<int> ids, void Function(DownloadTask) updates) async {
+    if (ids.isEmpty) return;
+    await isar.writeTxn(() async {
+      final tasks = await isar.downloadTasks.getAll(ids);
+      final toSave = <DownloadTask>[];
+      for (final task in tasks) {
+        if (task != null) {
+          updates(task);
+          toSave.add(task);
+        }
+      }
+      if (toSave.isNotEmpty) {
+        await isar.downloadTasks.putAll(toSave);
+      }
+    });
   }
 
   // Saves or updates a task in the database.

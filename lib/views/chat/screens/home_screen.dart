@@ -77,11 +77,13 @@ class HomeScreen extends ConsumerWidget {
 
     // Track whether a thumbnail preview is visible to enable scrolling + shift content up
     final prefetchStatus = ref.watch(prefetchStatusProvider);
-    final prefetchedMap = ref.watch(prefetchedMetadataProvider);
     final currentUrl = controller.text;
+    final thumbnail = ref.watch(
+      prefetchedMetadataProvider.select((m) => m[currentUrl]?.thumbnail),
+    );
     final hasThumbnail = prefetchStatus == PrefetchStatus.ready &&
-        prefetchedMap[currentUrl]?.thumbnail != null &&
-        prefetchedMap[currentUrl]!.thumbnail!.isNotEmpty;
+        thumbnail != null &&
+        thumbnail.isNotEmpty;
 
     return MouseRegion(
       child: Stack(
@@ -562,11 +564,8 @@ class _GeometricFallingStarsState extends State<_GeometricFallingStars>
     with SingleTickerProviderStateMixin {
   late final AnimationController _ctrl;
   final List<_FallingStar> _stars = [];
+  Duration? _lastElapsed;
 
-  // --- Config ---
-  // Reduced from 7 -> 5: the home screen already has a lot of UI, so a
-  // slightly sparser field reads as "comet fragments" instead of "meteor
-  // shower" and keeps focus on the search bar / logo.
   static const int _maxStars = 5;
   static const double _spawnInterval = 1.8; // seconds between spawns
   double _spawnTimer = 0;
@@ -585,7 +584,16 @@ class _GeometricFallingStarsState extends State<_GeometricFallingStars>
   }
 
   void _tick() {
-    const dt = 1.0 / 60.0; // ~60fps
+    final now = _ctrl.lastElapsedDuration;
+    double dt = 1.0 / 60.0;
+    if (now != null && _lastElapsed != null) {
+      final deltaUs = (now - _lastElapsed!).inMicroseconds;
+      if (deltaUs > 0) {
+        dt = (deltaUs / 1000000.0).clamp(0.001, 0.05);
+      }
+    }
+    _lastElapsed = now;
+
     _spawnTimer += dt;
 
     // Spawn new stars periodically
@@ -594,7 +602,7 @@ class _GeometricFallingStarsState extends State<_GeometricFallingStars>
       _stars.add(_createStar());
     }
 
-    // Update stars
+    // Update stars (mutates in-place; CustomPainter repaints via listenable without setState)
     for (final star in _stars) {
       star.x += math.cos(star.angle) * star.speed * dt;
       star.y += math.sin(star.angle) * star.speed * dt;
@@ -617,8 +625,6 @@ class _GeometricFallingStarsState extends State<_GeometricFallingStars>
 
     // Remove off-screen stars
     _stars.removeWhere((s) => s.y > 1.3 || s.x < -0.3 || s.x > 1.3);
-
-    setState(() {});
   }
 
   _FallingStar _createStar() {
@@ -694,12 +700,15 @@ class _GeometricFallingStarsState extends State<_GeometricFallingStars>
 
   @override
   Widget build(BuildContext context) {
-    return CustomPaint(
-      painter: _FallingStarsPainter(
-        stars: _stars,
-        isLightTheme: widget.isLightTheme,
+    return RepaintBoundary(
+      child: CustomPaint(
+        painter: _FallingStarsPainter(
+          stars: _stars,
+          isLightTheme: widget.isLightTheme,
+          repaint: _ctrl,
+        ),
+        size: Size.infinite,
       ),
-      size: Size.infinite,
     );
   }
 }
@@ -708,7 +717,27 @@ class _FallingStarsPainter extends CustomPainter {
   final List<_FallingStar> stars;
   final bool isLightTheme;
 
-  _FallingStarsPainter({required this.stars, required this.isLightTheme});
+  // Reusable Paint & Path instances to avoid per-frame allocations
+  final Paint _debrisPaint = Paint()..style = PaintingStyle.fill;
+  final Paint _edgePaint = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 1.5
+    ..strokeJoin = StrokeJoin.miter;
+  final Paint _fillPaint = Paint()..style = PaintingStyle.fill;
+  final Paint _innerPaint = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 0.7;
+  final Paint _tailFillPaint = Paint()..style = PaintingStyle.fill;
+  final Paint _tailSpinePaint = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 1.0;
+  final Path _path = Path();
+
+  _FallingStarsPainter({
+    required this.stars,
+    required this.isLightTheme,
+    required Listenable repaint,
+  }) : super(repaint: repaint);
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -724,73 +753,54 @@ class _FallingStarsPainter extends CustomPainter {
         final dx = cx + d.offsetX;
         final dy = cy + d.offsetY;
         final alpha = d.opacity * star.opacity;
-        if (alpha <= 0) continue;
+        if (alpha <= 0 || d.shape.isEmpty) continue;
 
-        final paint = Paint()
-          ..color = isLightTheme
-              ? Color.fromRGBO(30, 30, 30, alpha * 0.6)
-              : Color.fromRGBO(200, 210, 220, alpha * 0.5)
-          ..style = PaintingStyle.fill;
+        _debrisPaint.color = isLightTheme
+            ? Color.fromRGBO(30, 30, 30, alpha * 0.6)
+            : Color.fromRGBO(200, 210, 220, alpha * 0.5);
 
-        final path = Path();
-        if (d.shape.isNotEmpty) {
-          path.moveTo(dx + d.shape[0].dx, dy + d.shape[0].dy);
-          for (int i = 1; i < d.shape.length; i++) {
-            path.lineTo(dx + d.shape[i].dx, dy + d.shape[i].dy);
-          }
-          path.close();
+        _path.reset();
+        _path.moveTo(dx + d.shape[0].dx, dy + d.shape[0].dy);
+        for (int i = 1; i < d.shape.length; i++) {
+          _path.lineTo(dx + d.shape[i].dx, dy + d.shape[i].dy);
         }
-        canvas.drawPath(path, paint);
+        _path.close();
+        canvas.drawPath(_path, _debrisPaint);
       }
 
       // --- Draw main meteor polygon (on top) ---
       final meteorAlpha = star.opacity;
-      if (meteorAlpha <= 0) continue;
+      if (meteorAlpha <= 0 || star.vertices.isEmpty) continue;
 
       canvas.save();
       canvas.translate(cx, cy);
       canvas.rotate(star.rotation);
 
-      // Wireframe edges (geometric look)
-      final edgePaint = Paint()
-        ..color = isLightTheme
-            ? Color.fromRGBO(20, 20, 20, meteorAlpha * 0.85)
-            : Color.fromRGBO(220, 225, 230, meteorAlpha * 0.8)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.5
-        ..strokeJoin = StrokeJoin.miter;
+      _edgePaint.color = isLightTheme
+          ? Color.fromRGBO(20, 20, 20, meteorAlpha * 0.85)
+          : Color.fromRGBO(220, 225, 230, meteorAlpha * 0.8);
+      _fillPaint.color = isLightTheme
+          ? Color.fromRGBO(40, 40, 40, meteorAlpha * 0.12)
+          : Color.fromRGBO(200, 210, 220, meteorAlpha * 0.08);
 
-      // Semi-transparent fill
-      final fillPaint = Paint()
-        ..color = isLightTheme
-            ? Color.fromRGBO(40, 40, 40, meteorAlpha * 0.12)
-            : Color.fromRGBO(200, 210, 220, meteorAlpha * 0.08)
-        ..style = PaintingStyle.fill;
-
-      final path = Path();
-      if (star.vertices.isNotEmpty) {
-        path.moveTo(star.vertices[0].dx, star.vertices[0].dy);
-        for (int i = 1; i < star.vertices.length; i++) {
-          path.lineTo(star.vertices[i].dx, star.vertices[i].dy);
-        }
-        path.close();
+      _path.reset();
+      _path.moveTo(star.vertices[0].dx, star.vertices[0].dy);
+      for (int i = 1; i < star.vertices.length; i++) {
+        _path.lineTo(star.vertices[i].dx, star.vertices[i].dy);
       }
+      _path.close();
 
-      canvas.drawPath(path, fillPaint);
-      canvas.drawPath(path, edgePaint);
+      canvas.drawPath(_path, _fillPaint);
+      canvas.drawPath(_path, _edgePaint);
 
       // Internal structure lines (crystalline facets)
       if (star.vertices.length >= 4) {
-        final innerPaint = Paint()
-          ..color = isLightTheme
-              ? Color.fromRGBO(30, 30, 30, meteorAlpha * 0.35)
-              : Color.fromRGBO(200, 210, 220, meteorAlpha * 0.25)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 0.7;
+        _innerPaint.color = isLightTheme
+            ? Color.fromRGBO(30, 30, 30, meteorAlpha * 0.35)
+            : Color.fromRGBO(200, 210, 220, meteorAlpha * 0.25);
 
-        // Draw lines from centre to alternating vertices
         for (int i = 0; i < star.vertices.length; i += 2) {
-          canvas.drawLine(Offset.zero, star.vertices[i], innerPaint);
+          canvas.drawLine(Offset.zero, star.vertices[i], _innerPaint);
         }
       }
 
@@ -805,12 +815,10 @@ class _FallingStarsPainter extends CustomPainter {
     final alpha = star.opacity;
     if (alpha <= 0 || star.tailLength <= 0) return;
 
-    // Direction the star travels; tail points the opposite way.
     final dirX = math.cos(star.angle);
     final dirY = math.sin(star.angle);
     final backX = -dirX;
     final backY = -dirY;
-    // Perpendicular vector, used for the tail's base width.
     final perpX = -dirY;
     final perpY = dirX;
 
@@ -818,8 +826,6 @@ class _FallingStarsPainter extends CustomPainter {
     final tipX = cx + backX * star.tailLength;
     final tipY = cy + backY * star.tailLength;
 
-    // Base corners sit just at the edge of the meteor body, not its centre,
-    // so the tail visually emerges from the crystal rather than overlapping it.
     final baseOffset = star.size * 0.35;
     final baseCx = cx + backX * baseOffset;
     final baseCy = cy + backY * baseOffset;
@@ -828,43 +834,32 @@ class _FallingStarsPainter extends CustomPainter {
     final baseRightX = baseCx - perpX * baseWidth * 0.5;
     final baseRightY = baseCy - perpY * baseWidth * 0.5;
 
-    final tailPath = Path()
+    _path.reset();
+    _path
       ..moveTo(baseLeftX, baseLeftY)
       ..lineTo(tipX, tipY)
       ..lineTo(baseRightX, baseRightY)
       ..close();
 
-    // Gradient shader fades the tail from the meteor's colour down to fully
-    // transparent at the tip, matching the logo's "dissolving" comet trail.
     final baseColor = isLightTheme
         ? Color.fromRGBO(20, 20, 20, alpha * 0.55)
         : Color.fromRGBO(220, 225, 230, alpha * 0.5);
+    final shader = ui.Gradient.linear(
+      Offset(baseCx, baseCy),
+      Offset(tipX, tipY),
+      [baseColor, baseColor.withValues(alpha: 0.0)],
+    );
 
-    final fillPaint = Paint()
-      ..shader = ui.Gradient.linear(
-        Offset(baseCx, baseCy),
-        Offset(tipX, tipY),
-        [baseColor, baseColor.withOpacity(0.0)],
-      )
-      ..style = PaintingStyle.fill;
+    _tailFillPaint.shader = shader;
+    canvas.drawPath(_path, _tailFillPaint);
 
-    canvas.drawPath(tailPath, fillPaint);
-
-    // A thin centre spine strengthens the "streak" read at small sizes.
-    final spinePaint = Paint()
-      ..shader = ui.Gradient.linear(
-        Offset(baseCx, baseCy),
-        Offset(tipX, tipY),
-        [baseColor, baseColor.withOpacity(0.0)],
-      )
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.0;
-
-    canvas.drawLine(Offset(baseCx, baseCy), Offset(tipX, tipY), spinePaint);
+    _tailSpinePaint.shader = shader;
+    canvas.drawLine(Offset(baseCx, baseCy), Offset(tipX, tipY), _tailSpinePaint);
   }
 
   @override
-  bool shouldRepaint(covariant _FallingStarsPainter oldDelegate) => true;
+  bool shouldRepaint(covariant _FallingStarsPainter oldDelegate) =>
+      oldDelegate.isLightTheme != isLightTheme;
 }
 
 /// Minimal pseudo-random number generator for deterministic aesthetics.

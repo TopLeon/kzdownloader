@@ -61,19 +61,14 @@ class IDMDownloader {
   final Completer<void> _taskCompleter = Completer<void>();
   Timer? _monitorTimer;
 
-  // ignore: unused_field
-  Isolate? _writerIsolate; // retained for future explicit termination
+  Isolate? _writerIsolate;
   SendPort? _writerSendPort;
   final Completer<SendPort> _writerPortCompleter = Completer<SendPort>();
 
   int _totalFileSize = 0;
   int _totalDownloaded = 0;
-  // ignore: unused_field
-  int _lastTotalDownloaded = 0;
   DateTime _lastStateSave = DateTime.now();
   static const Duration _stateSaveInterval = Duration(seconds: 5);
-  // ignore: unused_field
-  int _supervisorTick = 0;
   DateTime _lastSplitCheck = DateTime.now();
   bool _splitDisabled = false;
   static const int _maxTotalSegments = 64;
@@ -162,23 +157,23 @@ class IDMDownloader {
           _totalFileSize = knownFileSize;
           acceptRanges = knownAcceptRanges ?? false;
         } else {
-          final headRes = await getHeadInfo(url, currentHeaders);
+          final headRes = await getHeadInfo(
+            url,
+            currentHeaders,
+            proxy: proxyConfig,
+          );
           _totalFileSize = int.tryParse(headRes['content-length'] ?? '0') ?? 0;
           final arHeader = headRes['accept-ranges'];
           acceptRanges =
               arHeader != null && arHeader.toLowerCase().contains('bytes');
         }
 
-        _writerSendPort!.send({
-          'cmd': 'initFile',
-          'path': _savePath,
-          'size': _totalFileSize,
-        });
-
         if (_totalFileSize == 0) {
           throw Exception(
               "Unknown file size - not supported with range splitting.");
         }
+
+        await _initWriterFile(_savePath, _totalFileSize, resume: false);
 
         if (!acceptRanges || _totalFileSize < 1024 * 1024) {
           if (!acceptRanges) {
@@ -221,12 +216,7 @@ class IDMDownloader {
         }
       } else {
         debugPrint("Resuming download from state file...");
-        _writerSendPort!.send({
-          'cmd': 'initFile',
-          'path': _savePath,
-          'size': _totalFileSize,
-          'resume': true,
-        });
+        await _initWriterFile(_savePath, _totalFileSize, resume: true);
       }
 
       final spawnFutures = <Future<void>>[];
@@ -237,7 +227,6 @@ class IDMDownloader {
       }
       await Future.wait(spawnFutures);
 
-      _lastTotalDownloaded = _totalDownloaded;
       _startSupervisor(url, currentHeaders, writerPort);
       await _taskCompleter.future;
 
@@ -282,7 +271,7 @@ class IDMDownloader {
             endPos: wData['endPos'],
             isDone: wData['isDone'],
           );
-          if (w.currentPos < w.endPos) w.isDone = false;
+          if (w.currentPos <= w.endPos) w.isDone = false;
           _workers.add(w);
 
           if (state['totalDownloaded'] == null) {
@@ -381,11 +370,14 @@ class IDMDownloader {
                 'Worker ${w.id} downgraded from proxy to direct connection');
             break;
           case 'error':
+            final errMsg = msg['message']?.toString() ?? 'Worker ${w.id} error';
             if (!_statusController.isClosed) {
-              _statusController
-                  .add({'status': 'error', 'error': msg['message']});
+              _statusController.add({'status': 'error', 'error': errMsg});
             }
             w.isDone = true;
+            if (!_taskCompleter.isCompleted) {
+              _taskCompleter.completeError(Exception(errMsg));
+            }
             break;
         }
       }
@@ -464,8 +456,17 @@ class IDMDownloader {
         ? (init.globalSpeedLimit / max(1, init.activeWorkerCount))
         : 0.0;
 
+    // Single reusable ACK port for this worker isolate (closed in outer finally)
+    final ackPort = ReceivePort();
+    final ackSendPort = ackPort.sendPort;
+    final ackIterator = StreamIterator(ackPort);
+
     try {
       while (!cancelled && (isUnknownSize || currentPos <= endPos)) {
+        final buffer = BytesBuilder(copy: false);
+        int bufferStartPos = currentPos;
+        int localBytes = 0;
+
         try {
           final rustStream = downloadChunkStream(
             init.url,
@@ -483,14 +484,7 @@ class IDMDownloader {
             onDone: controller.close,
           );
 
-          final buffer = BytesBuilder(copy: false);
-          int bufferStartPos = currentPos;
-          const int batchSize = 512 * 1024; // Lower batch size to reduce latency spikes on write isolate
-          int localBytes = 0;
-
-          final ackPort = ReceivePort();
-          final ackSendPort = ackPort.sendPort;
-          final ackIterator = StreamIterator(ackPort);
+          const int batchSize = 512 * 1024;
 
           DateTime lastProgressUpdate = DateTime.now();
           const progressInterval = Duration(milliseconds: 50);
@@ -508,6 +502,7 @@ class IDMDownloader {
 
             if (!isUnknownSize) {
               final limit = endPos - currentPos + 1;
+              if (limit <= 0) break;
               if (chunk.length > limit) {
                 data = chunk.sublist(0, limit);
               }
@@ -534,15 +529,18 @@ class IDMDownloader {
                     }
                   }
                 }
-                // Continuous token bucket like window
                 if (throttleStopwatch.elapsedMilliseconds > 1000) {
                   final deduction = workerSpeedLimit.toInt();
                   throttleBatchBytes -= deduction;
                   if (throttleBatchBytes < 0) throttleBatchBytes = 0;
                   throttleStopwatch.reset();
-                  // For a precise token bucket we'd just track the elapsed time,
-                  // but this is a simple sufficient approximation.
                 }
+              }
+
+              if (buffer.length >= batchSize) {
+                await _flushBufferToWriter(init.writerPort, buffer.takeBytes(),
+                    bufferStartPos, ackSendPort, ackIterator);
+                bufferStartPos = currentPos;
               }
 
               final now = DateTime.now();
@@ -552,17 +550,12 @@ class IDMDownloader {
                   mainPort.send({
                     'type': 'progress',
                     'bytes': localBytes,
-                    'currentPos': currentPos,
+                    // Report flushed position so resume metadata never skips unwritten bytes
+                    'currentPos': bufferStartPos,
                   });
                   localBytes = 0;
                   lastProgressUpdate = now;
                 }
-              }
-
-              if (buffer.length >= batchSize) {
-                await _flushBufferToWriter(init.writerPort, buffer.takeBytes(),
-                    bufferStartPos, ackSendPort, ackIterator);
-                bufferStartPos = currentPos;
               }
             }
           }
@@ -573,23 +566,30 @@ class IDMDownloader {
           if (buffer.length > 0) {
             await _flushBufferToWriter(init.writerPort, buffer.takeBytes(),
                 bufferStartPos, ackSendPort, ackIterator);
+            bufferStartPos = currentPos;
           }
-
-          await ackIterator.cancel();
-          ackPort.close();
 
           if (!cancelled && localBytes > 0) {
             mainPort.send({
               'type': 'progress',
               'bytes': localBytes,
-              'currentPos': currentPos,
+              'currentPos': bufferStartPos,
             });
+            localBytes = 0;
           }
 
-          if (cancelled) break;
+          if (cancelled) {
+            // Ensure main isolate has accurate flushed position before saving state on pause
+            mainPort.send({
+              'type': 'progress',
+              'bytes': 0,
+              'currentPos': bufferStartPos,
+            });
+            break;
+          }
 
           if (!isUnknownSize) {
-            if (currentPos >= endPos) {
+            if (currentPos > endPos) {
               break;
             } else {
               throw Exception("Stream ended prematurely");
@@ -598,11 +598,50 @@ class IDMDownloader {
             break;
           }
         } catch (e) {
-          if (cancelled) break;
+          // Cancel active stream resources before retrying
+          try {
+            await activeHttpSub?.cancel();
+          } catch (_) {}
+          try {
+            if (activeStreamController != null &&
+                !activeStreamController.isClosed) {
+              await activeStreamController.close();
+            }
+          } catch (_) {}
+          activeHttpSub = null;
+          activeStreamController = null;
+
+          // Flush any valid bytes buffered before the stream error, or roll back
+          // currentPos so retries never leave zero-filled holes in the file.
+          if (buffer.length > 0) {
+            try {
+              await _flushBufferToWriter(init.writerPort, buffer.takeBytes(),
+                  bufferStartPos, ackSendPort, ackIterator);
+              bufferStartPos = currentPos;
+            } catch (_) {
+              buffer.clear();
+              currentPos = bufferStartPos;
+            }
+          } else {
+            currentPos = bufferStartPos;
+          }
+
+          if (cancelled) {
+            mainPort.send({
+              'type': 'progress',
+              'bytes': 0,
+              'currentPos': bufferStartPos,
+            });
+            break;
+          }
 
           final err = e.toString().toLowerCase();
 
-          // Manages critical errors
+          // Fatal errors that should not be retried
+          if (err.contains("writer error")) {
+            mainPort.send({'type': 'error', 'message': e.toString()});
+            return;
+          }
           if (err.contains("403") || err.contains("forbidden")) {
             mainPort
                 .send({'type': 'error', 'message': "Link Expired (403): $e"});
@@ -613,6 +652,10 @@ class IDMDownloader {
               'type': 'error',
               'message': "Range Not Satisfiable (416): $e"
             });
+            return;
+          }
+          if (err.contains("ignored range header")) {
+            mainPort.send({'type': 'error', 'message': e.toString()});
             return;
           }
 
@@ -672,6 +715,10 @@ class IDMDownloader {
       }
     } finally {
       try {
+        await ackIterator.cancel();
+      } catch (_) {}
+      ackPort.close();
+      try {
         activeHttpSub?.cancel();
       } catch (_) {}
       try {
@@ -699,7 +746,35 @@ class IDMDownloader {
       'data': TransferableTypedData.fromList([buffer]),
       'ackPort': ackSendPort,
     });
-    await ackIterator.moveNext();
+    if (await ackIterator.moveNext()) {
+      final ack = ackIterator.current;
+      if (ack is Map && ack['error'] != null) {
+        throw Exception('Writer error: ${ack['error']}');
+      }
+    }
+  }
+
+  Future<void> _initWriterFile(
+    String path,
+    int size, {
+    required bool resume,
+  }) async {
+    final ackPort = ReceivePort();
+    try {
+      _writerSendPort!.send({
+        'cmd': 'initFile',
+        'path': path,
+        'size': size,
+        'resume': resume,
+        'ackPort': ackPort.sendPort,
+      });
+      final ack = await ackPort.first.timeout(const Duration(seconds: 30));
+      if (ack is Map && ack['error'] != null) {
+        throw Exception('Failed to initialize output file: ${ack['error']}');
+      }
+    } finally {
+      ackPort.close();
+    }
   }
 
   Future<void> _spawnWriter() async {
@@ -723,24 +798,33 @@ class IDMDownloader {
           final path = msg['path'] as String;
           final size = msg['size'] as int;
           final resume = msg['resume'] ?? false;
+          final ackPort = msg['ackPort'] as SendPort?;
 
-          final f = File(path);
-          if (!resume && await f.exists()) await f.delete();
-          raf = await f.open(mode: resume ? FileMode.append : FileMode.write);
-
-          if (!resume && size > 0 && Platform.isWindows) {
-            _setSparseFileWindows(path);
-          }
-          if (!resume && size > 0 && size < 500 * 1024 * 1024) {
-            try {
-              await raf.truncate(size);
-            } catch (_) {
-              try {
-                await raf.setPosition(size - 1);
-                await raf.writeByte(0);
-                await raf.setPosition(0);
-              } catch (_) {}
+          try {
+            final f = File(path);
+            if (!await f.parent.exists()) {
+              await f.parent.create(recursive: true);
             }
+            if (!resume && await f.exists()) await f.delete();
+            raf = await f.open(mode: resume ? FileMode.append : FileMode.write);
+
+            if (!resume && size > 0 && Platform.isWindows) {
+              _setSparseFileWindows(path);
+            }
+            if (!resume && size > 0 && size < 500 * 1024 * 1024) {
+              try {
+                await raf.truncate(size);
+              } catch (_) {
+                try {
+                  await raf.setPosition(size - 1);
+                  await raf.writeByte(0);
+                  await raf.setPosition(0);
+                } catch (_) {}
+              }
+            }
+            ackPort?.send('ack');
+          } catch (e) {
+            ackPort?.send({'error': e.toString()});
           }
         } else if (cmd == 'write') {
           final offset = msg['offset'] as int;
@@ -750,11 +834,14 @@ class IDMDownloader {
             try {
               await raf.setPosition(offset);
               await raf.writeFrom(data.materialize().asUint8List());
+              ackPort?.send('ack');
             } catch (e) {
               debugPrint('Writer: error at offset $offset: $e');
+              ackPort?.send({'error': e.toString()});
             }
+          } else {
+            ackPort?.send({'error': 'File handle not initialized'});
           }
-          ackPort?.send('ack');
         } else if (cmd == 'close') {
           if (raf != null) {
             try {
@@ -838,8 +925,6 @@ class IDMDownloader {
     _lastSplitCheck = DateTime.now();
 
     _monitorTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
-      _supervisorTick++;
-
       // 24h timeout check
       if (_startTime != null &&
           DateTime.now().difference(_startTime!).inHours >= 24) {
@@ -870,8 +955,6 @@ class IDMDownloader {
       if (_totalFileSize > 0 && _totalDownloaded > _totalFileSize) {
         _totalDownloaded = _totalFileSize;
       }
-
-      _lastTotalDownloaded = _totalDownloaded;
 
       final displaySpeed = _speed.update(_totalDownloaded);
       final remaining = _totalFileSize - _totalDownloaded;
@@ -910,18 +993,20 @@ class IDMDownloader {
     final calculatedEta =
         eta ?? _speed.formatEta(_totalFileSize - _totalDownloaded);
 
-    final workersInfo = _workers
-        .map((w) => {
-              'id': w.id,
-              'progress': w.endPos - w.startPos > 0
-                  ? (w.currentPos - w.startPos) / (w.endPos - w.startPos)
-                  : 0.0,
-              'isDone': w.isDone,
-              'startPos': w.startPos,
-              'currentPos': w.currentPos,
-              'endPos': w.endPos,
-            })
-        .toList();
+    final workersInfo = _workers.map((w) {
+      final totalRange = w.endPos - w.startPos + 1;
+      final ratio = totalRange > 0
+          ? ((w.currentPos - w.startPos) / totalRange).clamp(0.0, 1.0)
+          : 0.0;
+      return {
+        'id': w.id,
+        'progress': ratio,
+        'isDone': w.isDone,
+        'startPos': w.startPos,
+        'currentPos': w.currentPos,
+        'endPos': w.endPos,
+      };
+    }).toList();
 
     _statusController.add({
       'status': 'running',
@@ -952,7 +1037,12 @@ class IDMDownloader {
 
     while (_pendingWorkers.isNotEmpty && activeIsolates < maxConcurrent) {
       final worker = _pendingWorkers.removeAt(0);
-      _spawnWorker(worker, url, headers, writerPort);
+      _spawnWorker(worker, url, headers, writerPort).catchError((e) {
+        debugPrint('Failed to spawn pending worker ${worker.id}: $e');
+        if (!_taskCompleter.isCompleted) {
+          _taskCompleter.completeError(e);
+        }
+      });
       activeIsolates++;
     }
   }
@@ -1098,9 +1188,14 @@ class IDMDownloader {
       try {
         await Future.delayed(const Duration(milliseconds: 100));
         _writerSendPort!.send({'cmd': 'close'});
+        await Future.delayed(const Duration(milliseconds: 100));
       } catch (_) {}
       _writerSendPort = null;
     }
+    try {
+      _writerIsolate?.kill(priority: Isolate.immediate);
+    } catch (_) {}
+    _writerIsolate = null;
 
     if (!_statusController.isClosed) await _statusController.close();
   }

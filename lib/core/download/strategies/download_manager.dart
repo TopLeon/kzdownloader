@@ -50,19 +50,26 @@ class DownloadManager {
     if (_runningTaskIds.contains(taskId)) return;
     if (_queue.any((e) => e.taskId == taskId)) return;
 
+    // Reserve slot immediately before any await to prevent duplicate concurrent enqueues
+    _runningTaskIds.add(taskId);
     await _loadMaxConcurrent();
 
-    if (_runningTaskIds.length < _maxConcurrent) {
-      _runningTaskIds.add(taskId);
+    // Check against limit (count includes our reservation, so <= _maxConcurrent)
+    if (_runningTaskIds.length <= _maxConcurrent) {
       try {
         await startCallback();
       } catch (e) {
         debugPrint('[DownloadManager] startCallback error for $taskId: $e');
+        onComplete(taskId);
       }
     } else {
-      _queue.add(_QueueEntry(taskId, startCallback));
-      debugPrint(
-          '[DownloadManager] Task $taskId queued (${_queue.length} in queue, $_maxConcurrent max)');
+      // Over concurrency limit: move from running set into pending queue
+      _runningTaskIds.remove(taskId);
+      if (!_queue.any((e) => e.taskId == taskId)) {
+        _queue.add(_QueueEntry(taskId, startCallback));
+        debugPrint(
+            '[DownloadManager] Task $taskId queued (${_queue.length} in queue, $_maxConcurrent max)');
+      }
     }
   }
 
@@ -95,6 +102,7 @@ class DownloadManager {
       entry.startCallback().catchError((e) {
         debugPrint(
             '[DownloadManager] Queued startCallback error for ${entry.taskId}: $e');
+        onComplete(entry.taskId);
       });
     }
   }
@@ -117,12 +125,13 @@ class DownloadManager {
   int get queuedCount => _queue.length;
 
   Future<void> pauseAll() async {
-    for (var s in _strategies.values) {
-      await s.pause();
-    }
+    final activeStrategies = List<DownloadStrategy>.of(_strategies.values);
     _strategies.clear();
     _runningTaskIds.clear();
     _queue.clear();
+    for (var s in activeStrategies) {
+      await s.pause();
+    }
   }
 
   Future<void> resumeAll() async {
@@ -131,11 +140,12 @@ class DownloadManager {
   }
 
   Future<void> cancelAll() async {
-    for (var s in _strategies.values) {
-      await s.cancel();
-    }
+    final activeStrategies = List<DownloadStrategy>.of(_strategies.values);
     _strategies.clear();
     _runningTaskIds.clear();
     _queue.clear();
+    for (var s in activeStrategies) {
+      await s.cancel();
+    }
   }
 }

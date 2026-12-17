@@ -46,6 +46,16 @@ class MusicScreen extends ConsumerStatefulWidget {
 
 class _MusicScreenState extends ConsumerState<MusicScreen> {
   Playlist? _selectedPlaylist;
+  final List<StreamSubscription<List<DownloadTask>>> _importSubscriptions = [];
+
+  @override
+  void dispose() {
+    for (final sub in _importSubscriptions) {
+      sub.cancel();
+    }
+    _importSubscriptions.clear();
+    super.dispose();
+  }
 
   void _showCreatePlaylistDialog() {
     final controller = TextEditingController();
@@ -62,7 +72,7 @@ class _MusicScreenState extends ConsumerState<MusicScreen> {
         icon: Icons.playlist_add,
         iconColor: Colors.blueAccent,
         hasInput: true,
-        inputController: controller);
+        inputController: controller).whenComplete(controller.dispose);
   }
 
   Future<void> _importM3U8() async {
@@ -148,8 +158,13 @@ class _MusicScreenState extends ConsumerState<MusicScreen> {
             );
       }
 
-      StreamSubscription? sub;
+      StreamSubscription<List<DownloadTask>>? sub;
       sub = ref.read(dbServiceProvider).watchTasks().listen((tasks) async {
+        if (!mounted) {
+          await sub?.cancel();
+          _importSubscriptions.remove(sub);
+          return;
+        }
         final justCompleted = tasks.where((t) =>
             pendingUrls.contains(t.url) &&
             t.downloadStatus.isSuccess &&
@@ -158,6 +173,7 @@ class _MusicScreenState extends ConsumerState<MusicScreen> {
         for (final task in justCompleted) {
           if (!pendingUrls.contains(task.url)) continue;
           pendingUrls.remove(task.url);
+          if (!mounted) break;
           await ref
               .read(playlistListProvider.notifier)
               .addTasksToPlaylist(playlistId, [task]);
@@ -171,8 +187,21 @@ class _MusicScreenState extends ConsumerState<MusicScreen> {
           }
         }
 
-        if (pendingUrls.isEmpty) await sub?.cancel();
+        // Remove permanently failed/cancelled tasks so subscription doesn't leak forever
+        for (final task in tasks) {
+          if (pendingUrls.contains(task.url) &&
+              (task.downloadStatus == WorkStatus.failed ||
+                  task.downloadStatus == WorkStatus.cancelled)) {
+            pendingUrls.remove(task.url);
+          }
+        }
+
+        if (pendingUrls.isEmpty) {
+          await sub?.cancel();
+          _importSubscriptions.remove(sub);
+        }
       });
+      _importSubscriptions.add(sub);
     }
 
     if (!mounted) return;
@@ -245,6 +274,164 @@ class _MusicScreenState extends ConsumerState<MusicScreen> {
                 filterMusicTasks(tasks, widget.searchQuery),
                 widget.selectedSortOption);
 
+            // Watch only (currentTaskId, isPlaying) so audio position ticks never rebuild the library
+            final playingTuple = ref.watch(
+              audioStateProvider.select((s) => (s.currentTaskId, s.isPlaying)),
+            );
+
+            Widget buildMusicScrollView({required double playlistHorizontalPadding, required double sectionHorizontalPadding}) {
+              return CustomScrollView(
+                slivers: [
+                  SliverToBoxAdapter(
+                    child: Column(
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
+                          child: _buildPlaylistSectionHeader(l10n, colorScheme),
+                        ),
+                        Padding(
+                          padding: EdgeInsets.symmetric(
+                              horizontal: playlistHorizontalPadding,
+                              vertical: 8),
+                          child: SizedBox(
+                            height: 110,
+                            child: ListView(
+                              scrollDirection: Axis.horizontal,
+                              clipBehavior: Clip.none,
+                              children: [
+                                ...playlists.map((playlist) => Padding(
+                                      padding: const EdgeInsets.only(right: 16),
+                                      child: PlaylistCard(
+                                        playlist: playlist,
+                                        onTap: () => setState(
+                                            () => _selectedPlaylist = playlist),
+                                        gradientColors: [
+                                          Color(playlist.gradientColor1),
+                                          Color(playlist.gradientColor2),
+                                        ],
+                                      ),
+                                    )),
+                                buildNewMixCard(
+                                  context,
+                                  colorScheme.primary,
+                                  onTap: _showCreatePlaylistDialog,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 24),
+                        Padding(
+                          padding: EdgeInsets.symmetric(
+                              horizontal: sectionHorizontalPadding),
+                          child: Stack(
+                            children: [
+                              Padding(
+                                padding: const EdgeInsets.only(top: 24),
+                                child: SectionHeader(
+                                    title: l10n.musicSection,
+                                    icon: Icons.music_note),
+                              ),
+                              Positioned(
+                                right: 0,
+                                top: 16,
+                                child: SizedBox(
+                                  width: 156,
+                                  child: CustomDropdown<SortOption>(
+                                    hintText: getSortOptionLabel(
+                                        widget.selectedSortOption, l10n),
+                                    items: getAvailableSortOptionsForCategory(
+                                        TaskCategory.music),
+                                    closedHeaderPadding: const EdgeInsets.only(
+                                        top: 4, bottom: 4, right: 4),
+                                    expandedHeaderPadding:
+                                        const EdgeInsets.only(
+                                            top: 4, bottom: 4, right: 4),
+                                    initialItem: widget.selectedSortOption,
+                                    decoration: CustomDropdownDecoration(
+                                      closedFillColor: Colors.transparent,
+                                      expandedFillColor: colorScheme.surface,
+                                      closedBorderRadius:
+                                          BorderRadius.circular(8),
+                                      expandedBorderRadius:
+                                          BorderRadius.circular(8),
+                                      expandedBorder: Border.all(
+                                        color: colorScheme.primary
+                                            .withValues(alpha: 0.15),
+                                        width: 1,
+                                      ),
+                                    ),
+                                    listItemBuilder: (context, item, isSelected,
+                                        onItemSelect) {
+                                      return Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 6),
+                                        child: Text(
+                                          getSortOptionLabel(item, l10n),
+                                          style: TextStyle(
+                                            fontSize: 14,
+                                            fontWeight: isSelected
+                                                ? FontWeight.w600
+                                                : FontWeight.w400,
+                                            color: isSelected
+                                                ? colorScheme.primary
+                                                : colorScheme.onSurface,
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                    headerBuilder:
+                                        (context, selectedItem, isOpen) {
+                                      return Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 12, vertical: 8),
+                                        child: Row(
+                                          children: [
+                                            Icon(
+                                              getSortOptionIcon(selectedItem),
+                                              size: 18,
+                                              color: colorScheme.primary,
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Text(
+                                              getSortOptionLabel(
+                                                  selectedItem, l10n),
+                                              style: GoogleFonts.montserrat(
+                                                fontSize: 14,
+                                                fontWeight: FontWeight.w500,
+                                                color: colorScheme.onSurface,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      );
+                                    },
+                                    onChanged: (value) {
+                                      if (value != null) {
+                                        widget.onSortChanged(value);
+                                      }
+                                    },
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        _buildMusicTableHeader(colorScheme, l10n),
+                      ],
+                    ),
+                  ),
+                  if (musicTasks.isEmpty)
+                    SliverToBoxAdapter(
+                      child: _buildEmptyState(colorScheme, l10n),
+                    )
+                  else
+                    _buildMusicSliverList(
+                        musicTasks, colorScheme, playingTuple),
+                ],
+              );
+            }
+
             // Different layout for macOS vs Windows/Linux
             if (Platform.isMacOS) {
               // macOS: CategoryHeader inside left column
@@ -260,171 +447,9 @@ class _MusicScreenState extends ConsumerState<MusicScreen> {
                               onTaskAdded: widget.onTaskSelected,
                               onAddUrl: widget.onAddUrl),
                           Expanded(
-                            child: ListView(
-                              shrinkWrap: true,
-                              children: [
-                                Padding(
-                                  padding:
-                                      const EdgeInsets.fromLTRB(24, 24, 24, 0),
-                                  child: _buildPlaylistSectionHeader(
-                                      l10n, colorScheme),
-                                ),
-                                Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 32, vertical: 8),
-                                  child: SizedBox(
-                                    height: 110,
-                                    child: ListView(
-                                      scrollDirection: Axis.horizontal,
-                                      clipBehavior: Clip.none,
-                                      children: [
-                                        ...playlists.map((playlist) => Padding(
-                                              padding: const EdgeInsets.only(
-                                                  right: 16),
-                                              child: PlaylistCard(
-                                                playlist: playlist,
-                                                onTap: () => setState(() =>
-                                                    _selectedPlaylist =
-                                                        playlist),
-                                                gradientColors: [
-                                                  Color(
-                                                      playlist.gradientColor1),
-                                                  Color(
-                                                      playlist.gradientColor2),
-                                                ],
-                                              ),
-                                            )),
-                                        buildNewMixCard(
-                                          context,
-                                          colorScheme.primary,
-                                          onTap: _showCreatePlaylistDialog,
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 24),
-                                Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 24),
-                                  child: Stack(
-                                    children: [
-                                      Padding(
-                                        padding: const EdgeInsets.only(top: 24),
-                                        child: SectionHeader(
-                                            title: l10n.musicSection,
-                                            icon: Icons.music_note),
-                                      ),
-                                      Positioned(
-                                        right: 0,
-                                        top: 16,
-                                        child: SizedBox(
-                                          width: 155,
-                                          child: CustomDropdown<SortOption>(
-                                            hintText: getSortOptionLabel(
-                                                widget.selectedSortOption,
-                                                l10n),
-                                            items:
-                                                getAvailableSortOptionsForCategory(
-                                                    TaskCategory.music),
-                                            closedHeaderPadding:
-                                                const EdgeInsets.only(
-                                                    top: 4,
-                                                    bottom: 4,
-                                                    right: 4),
-                                            expandedHeaderPadding:
-                                                const EdgeInsets.only(
-                                                    top: 4,
-                                                    bottom: 4,
-                                                    right: 4),
-                                            initialItem:
-                                                widget.selectedSortOption,
-                                            decoration:
-                                                CustomDropdownDecoration(
-                                              closedFillColor:
-                                                  Colors.transparent,
-                                              expandedFillColor:
-                                                  colorScheme.surface,
-                                              closedBorderRadius:
-                                                  BorderRadius.circular(8),
-                                              expandedBorderRadius:
-                                                  BorderRadius.circular(8),
-                                              expandedBorder: Border.all(
-                                                color: colorScheme.primary
-                                                    .withValues(alpha: 0.15),
-                                                width: 1,
-                                              ),
-                                            ),
-                                            listItemBuilder: (context, item,
-                                                isSelected, onItemSelect) {
-                                              return Padding(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                        horizontal: 6),
-                                                child: Text(
-                                                  getSortOptionLabel(
-                                                      item, l10n),
-                                                  style: TextStyle(
-                                                    fontSize: 14,
-                                                    fontWeight: isSelected
-                                                        ? FontWeight.w600
-                                                        : FontWeight.w400,
-                                                    color: isSelected
-                                                        ? colorScheme.primary
-                                                        : colorScheme.onSurface,
-                                                  ),
-                                                ),
-                                              );
-                                            },
-                                            headerBuilder: (context,
-                                                selectedItem, isOpen) {
-                                              return Padding(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                        horizontal: 12,
-                                                        vertical: 8),
-                                                child: Row(
-                                                  children: [
-                                                    Icon(
-                                                      getSortOptionIcon(
-                                                          selectedItem),
-                                                      size: 18,
-                                                      color:
-                                                          colorScheme.primary,
-                                                    ),
-                                                    const SizedBox(width: 8),
-                                                    Text(
-                                                      getSortOptionLabel(
-                                                          selectedItem, l10n),
-                                                      style: GoogleFonts
-                                                          .montserrat(
-                                                        fontSize: 14,
-                                                        fontWeight:
-                                                            FontWeight.w500,
-                                                        color: colorScheme
-                                                            .onSurface,
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                              );
-                                            },
-                                            onChanged: (value) {
-                                              if (value != null) {
-                                                widget.onSortChanged(value);
-                                              }
-                                            },
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                _buildMusicTableHeader(colorScheme, l10n),
-                                musicTasks.isEmpty
-                                    ? _buildEmptyState(colorScheme, l10n)
-                                    : _buildMusicList(musicTasks, colorScheme),
-                              ],
+                            child: buildMusicScrollView(
+                              playlistHorizontalPadding: 32,
+                              sectionHorizontalPadding: 24,
                             ),
                           ),
                         ],
@@ -446,171 +471,9 @@ class _MusicScreenState extends ConsumerState<MusicScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Expanded(
-                            child: ListView(
-                              shrinkWrap: true,
-                              children: [
-                                Padding(
-                                  padding:
-                                      const EdgeInsets.fromLTRB(24, 24, 24, 0),
-                                  child: _buildPlaylistSectionHeader(
-                                      l10n, colorScheme),
-                                ),
-                                Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 24, vertical: 8),
-                                  child: SizedBox(
-                                    height: 110,
-                                    child: ListView(
-                                      scrollDirection: Axis.horizontal,
-                                      clipBehavior: Clip.none,
-                                      children: [
-                                        ...playlists.map((playlist) => Padding(
-                                              padding: const EdgeInsets.only(
-                                                  right: 16),
-                                              child: PlaylistCard(
-                                                playlist: playlist,
-                                                onTap: () => setState(() =>
-                                                    _selectedPlaylist =
-                                                        playlist),
-                                                gradientColors: [
-                                                  Color(
-                                                      playlist.gradientColor1),
-                                                  Color(
-                                                      playlist.gradientColor2),
-                                                ],
-                                              ),
-                                            )),
-                                        buildNewMixCard(
-                                          context,
-                                          colorScheme.primary,
-                                          onTap: _showCreatePlaylistDialog,
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 24),
-                                Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 32),
-                                  child: Stack(
-                                    children: [
-                                      Padding(
-                                        padding: const EdgeInsets.only(top: 24),
-                                        child: SectionHeader(
-                                            title: l10n.musicSection,
-                                            icon: Icons.music_note),
-                                      ),
-                                      Positioned(
-                                        right: 0,
-                                        top: 16,
-                                        child: SizedBox(
-                                          width: 156,
-                                          child: CustomDropdown<SortOption>(
-                                            hintText: getSortOptionLabel(
-                                                widget.selectedSortOption,
-                                                l10n),
-                                            items:
-                                                getAvailableSortOptionsForCategory(
-                                                    TaskCategory.music),
-                                            closedHeaderPadding:
-                                                const EdgeInsets.only(
-                                                    top: 4,
-                                                    bottom: 4,
-                                                    right: 4),
-                                            expandedHeaderPadding:
-                                                const EdgeInsets.only(
-                                                    top: 4,
-                                                    bottom: 4,
-                                                    right: 4),
-                                            initialItem:
-                                                widget.selectedSortOption,
-                                            decoration:
-                                                CustomDropdownDecoration(
-                                              closedFillColor:
-                                                  Colors.transparent,
-                                              expandedFillColor:
-                                                  colorScheme.surface,
-                                              closedBorderRadius:
-                                                  BorderRadius.circular(8),
-                                              expandedBorderRadius:
-                                                  BorderRadius.circular(8),
-                                              expandedBorder: Border.all(
-                                                color: colorScheme.primary
-                                                    .withValues(alpha: 0.15),
-                                                width: 1,
-                                              ),
-                                            ),
-                                            listItemBuilder: (context, item,
-                                                isSelected, onItemSelect) {
-                                              return Padding(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                        horizontal: 6),
-                                                child: Text(
-                                                  getSortOptionLabel(
-                                                      item, l10n),
-                                                  style: TextStyle(
-                                                    fontSize: 14,
-                                                    fontWeight: isSelected
-                                                        ? FontWeight.w600
-                                                        : FontWeight.w400,
-                                                    color: isSelected
-                                                        ? colorScheme.primary
-                                                        : colorScheme.onSurface,
-                                                  ),
-                                                ),
-                                              );
-                                            },
-                                            headerBuilder: (context,
-                                                selectedItem, isOpen) {
-                                              return Padding(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                        horizontal: 12,
-                                                        vertical: 8),
-                                                child: Row(
-                                                  children: [
-                                                    Icon(
-                                                      getSortOptionIcon(
-                                                          selectedItem),
-                                                      size: 18,
-                                                      color:
-                                                          colorScheme.primary,
-                                                    ),
-                                                    const SizedBox(width: 8),
-                                                    Text(
-                                                      getSortOptionLabel(
-                                                          selectedItem, l10n),
-                                                      style: GoogleFonts
-                                                          .montserrat(
-                                                        fontSize: 14,
-                                                        fontWeight:
-                                                            FontWeight.w500,
-                                                        color: colorScheme
-                                                            .onSurface,
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                              );
-                                            },
-                                            onChanged: (value) {
-                                              if (value != null) {
-                                                widget.onSortChanged(value);
-                                              }
-                                            },
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                _buildMusicTableHeader(colorScheme, l10n),
-                                musicTasks.isEmpty
-                                    ? _buildEmptyState(colorScheme, l10n)
-                                    : _buildMusicList(musicTasks, colorScheme),
-                              ],
+                            child: buildMusicScrollView(
+                              playlistHorizontalPadding: 24,
+                              sectionHorizontalPadding: 32,
                             ),
                           ),
                           _buildPlaylistDetailPane()
@@ -740,38 +603,40 @@ class _MusicScreenState extends ConsumerState<MusicScreen> {
     );
   }
 
-  Widget _buildMusicList(
-      List<DownloadTask> musicTasks, ColorScheme colorScheme) {
-    return ListView.builder(
-      shrinkWrap: true,
+  Widget _buildMusicSliverList(List<DownloadTask> musicTasks,
+      ColorScheme colorScheme, (int?, bool) playingTuple) {
+    final (playingTaskId, isAudioPlaying) = playingTuple;
+    return SliverPadding(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 100),
-      itemCount: musicTasks.length,
-      physics: const NeverScrollableScrollPhysics(),
-      itemBuilder: (context, index) {
-        final task = musicTasks[index];
-        final audioState = ref.watch(audioStateProvider);
-        final isPlaying =
-            audioState.currentTaskId == task.id && audioState.isPlaying;
+      sliver: SliverList.builder(
+        itemCount: musicTasks.length,
+        itemBuilder: (context, index) {
+          final task = musicTasks[index];
+          final isPlaying = playingTaskId == task.id && isAudioPlaying;
 
-        return MusicTableRow(
-          index: index + 1,
-          task: task,
-          isPlaying: isPlaying,
-          colorScheme: colorScheme,
-          onTap: () {
-            ref.read(audioStateProvider.notifier).playAudio(
-                  task.filePath!,
-                  thumbnail: task.thumbnail,
-                  title: task.title,
-                  channel: task.channelName,
-                  taskId: task.id,
-                );
-          },
-          onDelete: () {
-            ref.read(downloadListProvider.notifier).deleteTask(task.id);
-          },
-        );
-      },
+          return MusicTableRow(
+            key: ValueKey('music_${task.id}'),
+            index: index + 1,
+            task: task,
+            isPlaying: isPlaying,
+            colorScheme: colorScheme,
+            onTap: () {
+              final filePath = task.filePath;
+              if (filePath == null || filePath.isEmpty) return;
+              ref.read(audioStateProvider.notifier).playAudio(
+                    filePath,
+                    thumbnail: task.thumbnail,
+                    title: task.title,
+                    channel: task.channelName,
+                    taskId: task.id,
+                  );
+            },
+            onDelete: () {
+              ref.read(downloadListProvider.notifier).deleteTask(task.id);
+            },
+          );
+        },
+      ),
     );
   }
 

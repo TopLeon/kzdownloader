@@ -139,8 +139,9 @@ class SummaryManager extends _$SummaryManager {
         await db.updateTask(task.id, (t) {
           t.title = metadata['title'] ?? t.title;
           t.thumbnail = metadata['thumbnail'] ?? t.thumbnail;
-          if (metadata.containsKey('channelId')) {
-            t.channelId = metadata['channelId'];
+          final chId = metadata['channel_id'] ?? metadata['channelId'];
+          if (chId != null) {
+            t.channelId = chId;
           }
           if (metadata.containsKey('channel')) {
             t.channelName = metadata['channel'];
@@ -200,34 +201,48 @@ class SummaryManager extends _$SummaryManager {
           maxCharacters: maxChars,
         );
 
-        String fullSummary = '';
+        final summaryBuffer = StringBuffer();
         DateTime lastUiUpdate = DateTime.now();
+        bool wasCancelled = false;
 
         await for (final chunk in summaryStream) {
-          final currentTask = await db.getTask(task.id);
-          if (currentTask == null ||
-              currentTask.summaryStatus == WorkStatus.cancelled) {
+          // O(1) in-memory cancellation check on every token instead of hitting Isar per token
+          if (!ref.read(activeSummariesProvider.notifier).isGenerating(task.id)) {
+            wasCancelled = true;
             debugPrint(
-                '[Summary] Task ${task.id} cancelled or deleted, aborting');
+                '[Summary] Task ${task.id} cancelled, aborting stream');
             break;
           }
 
-          fullSummary += chunk;
+          summaryBuffer.write(chunk);
 
           final now = DateTime.now();
           if (now.difference(lastUiUpdate).inMilliseconds > 200) {
             lastUiUpdate = now;
+            final currentTask = await db.getTask(task.id);
+            if (currentTask == null ||
+                currentTask.summaryStatus == WorkStatus.cancelled) {
+              wasCancelled = true;
+              debugPrint(
+                  '[Summary] Task ${task.id} cancelled or deleted, aborting');
+              break;
+            }
+            final partial = summaryBuffer.toString();
             await db.updateTask(task.id, (t) {
-              t.summary = fullSummary;
+              t.summary = partial;
             });
           }
         }
 
+        if (wasCancelled) return;
+
+        final fullSummary = summaryBuffer.toString();
         if (fullSummary.trim().isEmpty) {
           throw Exception("AI generated an empty response. Please try again.");
         }
 
         await db.updateTask(task.id, (t) {
+          if (t.summaryStatus == WorkStatus.cancelled) return;
           t.summary = fullSummary;
           t.summaryStatus = WorkStatus.completed;
           t.errorMessage = null;

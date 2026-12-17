@@ -9,6 +9,7 @@ import 'package:path/path.dart' as path;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:kzdownloader/core/download/providers/download_provider.dart';
+import 'package:kzdownloader/core/utils/utils.dart';
 import 'package:kzdownloader/models/download_task.dart';
 import 'package:kzdownloader/views/chat/widgets/rainbow.dart';
 import 'package:kzdownloader/l10n/arb/app_localizations.dart';
@@ -34,24 +35,48 @@ class DownloadCard extends ConsumerStatefulWidget {
   ConsumerState<DownloadCard> createState() => _DownloadCardState();
 }
 
-class _DownloadCardState extends ConsumerState<DownloadCard>
-    with TickerProviderStateMixin {
+class _DownloadCardState extends ConsumerState<DownloadCard> {
   bool _isHovered = false;
-  late AnimationController _rotateController;
-  late AnimationController _pulseController;
+  bool _fileExists = false;
+  String? _checkedFilePath;
 
   @override
   void initState() {
     super.initState();
-    _rotateController = AnimationController(
-      vsync: this,
-      duration: const Duration(seconds: 3),
-    )..repeat();
+    _checkFileExists();
+  }
 
-    _pulseController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1500),
-    )..repeat(reverse: true);
+  @override
+  void didUpdateWidget(covariant DownloadCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.task.filePath != widget.task.filePath ||
+        oldWidget.task.downloadStatus != widget.task.downloadStatus) {
+      _checkFileExists();
+    }
+  }
+
+  Future<void> _checkFileExists() async {
+    final filePath = widget.task.filePath;
+    if (filePath == null || filePath.isEmpty) {
+      if (_fileExists) {
+        setState(() {
+          _fileExists = false;
+          _checkedFilePath = null;
+        });
+      }
+      return;
+    }
+    if (_checkedFilePath == filePath &&
+        widget.task.downloadStatus != WorkStatus.completed) {
+      return;
+    }
+    final exists = await File(filePath).exists();
+    if (mounted && (_fileExists != exists || _checkedFilePath != filePath)) {
+      setState(() {
+        _fileExists = exists;
+        _checkedFilePath = filePath;
+      });
+    }
   }
 
   void _confirmDelete() {
@@ -77,13 +102,6 @@ class _DownloadCardState extends ConsumerState<DownloadCard>
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
       ),
     );
-  }
-
-  @override
-  void dispose() {
-    _rotateController.dispose();
-    _pulseController.dispose();
-    super.dispose();
   }
 
   // Helper to get file type info (icon and color)
@@ -156,9 +174,10 @@ class _DownloadCardState extends ConsumerState<DownloadCard>
     final colorScheme = theme.colorScheme;
     final l10n = AppLocalizations.of(context)!;
 
-    // Watch live progress for immediate UI updates (bypasses Isar watch coalescing)
-    final liveProgressMap = ref.watch(activeDownloadProgressProvider);
-    final live = liveProgressMap[task.id];
+    // Watch only this task's live progress entry so idle cards never rebuild on other downloads
+    final live = ref.watch(
+      activeDownloadProgressProvider.select((m) => m[task.id]),
+    );
 
     // Consider downloading active if status is 'downloading' OR if there's live progress data
     final isDownloading =
@@ -272,7 +291,7 @@ class _DownloadCardState extends ConsumerState<DownloadCard>
                                           const SizedBox(height: 2),
                                           Text(
                                             task.category == TaskCategory.video
-                                                ? "${task.url.split('/')[2].replaceAll("www.", "")} - ${task.channelName ?? l10n.unknownChannel}"
+                                                ? "${UrlUtils.extractDisplayHost(task.url)} - ${task.channelName ?? l10n.unknownChannel}"
                                                 : task.url,
                                             style: GoogleFonts.montserrat(
                                                 fontSize: 13,
@@ -539,6 +558,7 @@ class _DownloadCardState extends ConsumerState<DownloadCard>
                                 _buildMetadataBadge(
                                   context,
                                   task: task,
+                                  live: live,
                                 ),
                             ],
                           ),
@@ -702,15 +722,13 @@ class _DownloadCardState extends ConsumerState<DownloadCard>
   }
 
   Widget _buildMetadataBadge(BuildContext context,
-      {required DownloadTask task}) {
+      {required DownloadTask task, Map<String, dynamic>? live}) {
     final theme = Theme.of(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final l10n = AppLocalizations.of(context)!;
     final colorScheme = theme.colorScheme;
 
     // Check live proxy status for generic downloads
-    final liveProgressMap = ref.watch(activeDownloadProgressProvider);
-    final live = liveProgressMap[task.id];
     final proxyActive = live?['proxyActive'] as bool? ?? false;
 
     return Padding(
@@ -777,7 +795,7 @@ class _DownloadCardState extends ConsumerState<DownloadCard>
             _buildMetaInternal(RI.RiAlertLine, l10n.error, theme, isDark),
           ] else if (task.downloadStatus == WorkStatus.cancelled) ...[
             _buildMetaInternal(RI.RiCloseLine, l10n.cancel, theme, isDark),
-          ] else if (File(task.filePath ?? '').existsSync()) ...[
+          ] else if (_fileExists) ...[
             _buildMetaInternal(
                 RI.RiDownloadLine, l10n.downloaded, theme, isDark),
           ] else if (task.filePath != null) ...[
